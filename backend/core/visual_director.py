@@ -126,6 +126,166 @@ def _group_words_timed_chunks(
     return chunks
 
 
+_COMPARISON_WORDS_RE = re.compile(
+    r"\b(vs|contra|frente\s+a|mientras\s+que|sin\s+embargo|en\s+cambio|pero|diferencia|comparado|supera|superior|peor|mejor)\b",
+    re.IGNORECASE,
+)
+_DATA_NUMBER_RE = re.compile(
+    r"\b(?:\d{4}|\d+(?:[.,]\d+)?\s*(?:%|km|m|mach|tn|t|kg|ms|s|mw|gw|años?|millones|mil|veces))\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_visual_entities(
+    text: str,
+    visual_bible: Optional[dict[str, Any]] = None,
+) -> list[str]:
+    """Extract concrete visual subjects (models, specs, years, proper nouns) from spoken text."""
+    raw = str(text or "")
+    if not raw.strip():
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(label: str) -> None:
+        clean = re.sub(r"\s+", " ", label).strip(".,;:¡!¿?\"'()[]")
+        key = clean.lower()
+        if clean and key not in seen:
+            seen.add(key)
+            found.append(clean)
+
+    for m in _MODEL_CODE_RE.finditer(raw):
+        _add(_norm_entity_code(m.group(0)).upper() if "-" in _norm_entity_code(m.group(0)) else m.group(0))
+
+    for pn in (visual_bible or {}).get("proper_nouns") or []:
+        pn_s = str(pn or "").strip()
+        if len(pn_s) >= 3 and re.search(rf"\b{re.escape(pn_s)}\b", raw, re.IGNORECASE):
+            _add(pn_s)
+
+    for m in _DATA_NUMBER_RE.finditer(raw):
+        _add(m.group(0))
+
+    return found
+
+
+def _segment_narrative_visual_beats(
+    words: list[WordTimestamp],
+    visual_bible: Optional[dict[str, Any]] = None,
+    is_short: bool = False,
+    preset: str = "fast",
+    pace_min: float = 2.5,
+    pace_max: float = 5.5,
+) -> list[dict[str, Any]]:
+    """Segment mapped words into dynamic narrative beats alternating fast entity cuts with slow reflective holds."""
+    if not words:
+        return []
+
+    scale = 0.85 if preset == "ultra_fast" else (1.20 if preset == "relaxed" else (1.08 if preset == "balanced" else 1.0))
+    if is_short:
+        fast_min, fast_max = max(1.2, 1.3 * scale), max(2.2, 2.8 * scale)
+        med_min, med_max = max(2.5, min(pace_min, 2.8) * scale), max(4.0, 4.8 * scale)
+        slow_target, hard_max = max(4.5, 5.4 * scale), max(6.2, 7.2 * scale)
+    else:
+        fast_min, fast_max = max(1.3, 1.4 * scale), max(2.4, 3.1 * scale)
+        med_min, med_max = max(3.0, min(pace_min, 3.5) * scale), max(4.8, min(pace_max, 6.0) * scale)
+        slow_target, hard_max = max(6.0, 8.2 * scale), max(9.5, 11.2 * scale)
+
+    beats: list[dict[str, Any]] = []
+    cur_words: list[WordTimestamp] = []
+    cur_start = words[0].start
+    prev_entities: set[str] = set()
+
+    def _flush_beat(buffer: list[WordTimestamp]) -> None:
+        nonlocal prev_entities
+        if not buffer:
+            return
+        b_start = round(buffer[0].start, 2)
+        b_end = round(buffer[-1].end, 2)
+        dur = max(0.1, b_end - b_start)
+        txt = " ".join(x.word for x in buffer).strip()
+        ents = _extract_visual_entities(txt, visual_bible)
+        has_cmp = bool(_COMPARISON_WORDS_RE.search(txt))
+        has_data = bool(_DATA_NUMBER_RE.search(txt))
+
+        if has_cmp:
+            tier, intent, tr_style = "fast", "comparison", "cut"
+        elif has_data and dur <= fast_max + 1.0:
+            tier, intent, tr_style = "fast", "data_point", "cut"
+        elif ents and (set(e.lower() for e in ents) - prev_entities or dur <= fast_max + 0.6):
+            tier, intent, tr_style = "fast", "entity_reveal", "cut"
+        elif dur >= (4.2 if is_short else 5.0):
+            tier, intent, tr_style = "slow", "reflection", "crossfade"
+        else:
+            tier, intent, tr_style = "medium", "explanation", "cut"
+
+        prev_entities = {e.lower() for e in ents}
+        beats.append(
+            {
+                "start": b_start,
+                "end": b_end,
+                "text": txt,
+                "pacing_tier": tier,
+                "beat_intent": intent,
+                "key_entities": ents[:6],
+                "transition_style": tr_style,
+            }
+        )
+
+    for idx, w in enumerate(words):
+        if not cur_words:
+            cur_start = w.start
+        cur_words.append(w)
+        dur = w.end - cur_start
+        txt_so_far = " ".join(x.word for x in cur_words)
+        ents_so_far = _extract_visual_entities(txt_so_far, visual_bible)
+        new_ents = {e.lower() for e in ents_so_far} - prev_entities
+        has_fast_signal = bool(new_ents or _COMPARISON_WORDS_RE.search(txt_so_far) or _DATA_NUMBER_RE.search(txt_so_far))
+
+        next_gap = (words[idx + 1].start - w.end) if idx + 1 < len(words) else 1.0
+        clean_w = w.word.strip()
+        ends_sentence = clean_w.endswith((".", "?", "!"))
+        ends_clause = ends_sentence or clean_w.endswith((",", ";", ":"))
+
+        next_lookahead = " ".join(x.word for x in words[idx + 1 : idx + 5]) if idx + 1 < len(words) else ""
+        next_has_new_ent = bool(
+            {e.lower() for e in _extract_visual_entities(next_lookahead, visual_bible)} - {e.lower() for e in ents_so_far}
+        ) or bool(_COMPARISON_WORDS_RE.search(next_lookahead))
+
+        should_cut = False
+        if idx == len(words) - 1:
+            should_cut = True
+        elif has_fast_signal and dur >= fast_min and (ends_clause or next_gap >= 0.18 or next_has_new_ent):
+            should_cut = True
+        elif has_fast_signal and dur >= fast_max:
+            should_cut = True
+        elif not has_fast_signal and dur >= med_min and next_has_new_ent and (ends_clause or next_gap >= 0.16):
+            should_cut = True
+        elif not has_fast_signal and dur >= slow_target and (ends_sentence or next_gap >= 0.25):
+            should_cut = True
+        elif not has_fast_signal and dur >= med_max and ends_sentence and len(ents_so_far) > 0:
+            should_cut = True
+        elif dur >= hard_max and (ends_clause or next_gap >= 0.15 or dur >= hard_max * 1.15):
+            should_cut = True
+
+        if should_cut:
+            _flush_beat(cur_words)
+            cur_words = []
+
+    if cur_words:
+        _flush_beat(cur_words)
+
+    # Merge tiny trailing fragment cleanly into preceding beat if below minimum cut threshold
+    if len(beats) >= 2 and (beats[-1]["end"] - beats[-1]["start"]) < 1.2:
+        prev_b = beats[-2]
+        last_b = beats.pop()
+        prev_b["end"] = last_b["end"]
+        prev_b["text"] = f"{prev_b['text']} {last_b['text']}".strip()
+        merged_ents = list(dict.fromkeys([*prev_b["key_entities"], *last_b["key_entities"]]))[:6]
+        prev_b["key_entities"] = merged_ents
+
+    return beats
+
+
 def _extract_spoken_context_for_shot(
     words: list[WordTimestamp],
     start: float,
@@ -189,13 +349,15 @@ def _normalize_storyboard_coverage(
                 s = 0.0
 
         # Snap cut cleanly toward nearest speech pause
+        sh_min_req = 1.2 if getattr(sh, "pacing_tier", "medium") == "fast" else min_shot_sec
         if e < dur - 1.0:
             snapped = _snap_to_pause_boundary(e, words, tolerance=0.45)
-            if snapped > cursor + min_shot_sec * 0.75 and snapped < dur - 0.8:
+            if snapped > cursor + sh_min_req * 0.75 and snapped < dur - 0.8:
                 e = snapped
 
         # Merge ultra-short shots into previous shot so there are no jarring flashes
-        if (e - cursor) < max(1.4, min_shot_sec * 0.60) and cleaned and e < dur - 0.5:
+        merge_floor = 1.2 if getattr(sh, "pacing_tier", "medium") == "fast" else max(1.4, min_shot_sec * 0.60)
+        if (e - cursor) < merge_floor and cleaned and e < dur - 0.5:
             cleaned[-1] = cleaned[-1].model_copy(update={"end": round(e, 2)})
             cursor = e
             continue
@@ -457,17 +619,27 @@ def generate_storyboard(
 
     is_short = clip.clip_type.startswith("short")
     raw_min = profile.visual.short_cut_min_sec if is_short else profile.visual.long_cut_min_sec
-    pace_min = max(1.5, min(raw_min, 5.0)) if is_short else max(2.5, raw_min)
+    pace_min = max(1.2, min(raw_min, 5.0)) if is_short else max(2.5, raw_min)
     pace_max = profile.visual.short_cut_max_sec if is_short else profile.visual.long_cut_max_sec
     pace_max = max(pace_min + 0.8, pace_max)
-    max_shots = max(8, int(duration / max(1.8, pace_min)) + 3) if is_short else max(12, int(duration / max(2.8, pace_min)) + 4)
-
-    chunks = _group_words_timed_chunks(
-        clip.mapped_words,
-        chunk_sec=(pace_min + pace_max) * 0.5,
-    )
+    use_dynamic_pacing = bool(getattr(profile.visual, "dynamic_narrative_pacing", True))
+    if use_dynamic_pacing and clip.mapped_words:
+        chunks = _segment_narrative_visual_beats(
+            clip.mapped_words,
+            visual_bible=visual_bible,
+            is_short=is_short,
+            preset=str(getattr(profile.visual, "visual_pace_preset", "fast") or "fast"),
+            pace_min=pace_min,
+            pace_max=pace_max,
+        )
+    else:
+        chunks = _group_words_timed_chunks(
+            clip.mapped_words,
+            chunk_sec=(pace_min + pace_max) * 0.5,
+        )
+    max_shots = max(len(chunks) + 4, int(duration / max(1.6, pace_min)) + 4) if is_short else max(len(chunks) + 4, int(duration / max(2.5, pace_min)) + 5)
     if not chunks:
-        chunks = [{"start": 0.0, "end": round(duration, 2), "text": clip.summary or "Narración principal"}]
+        chunks = [{"start": 0.0, "end": round(duration, 2), "text": clip.summary or "Narración principal", "pacing_tier": "medium", "beat_intent": "explanation", "key_entities": [], "transition_style": "cut"}]
 
     bible = visual_bible or {}
     fallback_query = str(bible.get("fallback_query") or "cinematic atmospheric light")
@@ -533,7 +705,15 @@ def generate_storyboard(
         f"Formato: {clip.aspect_ratio} | Tipo: {clip.clip_type}\n"
         f"{mood_line}"
         f"BIBLIA VISUAL DEL EPISODIO:\n{json.dumps(bible, ensure_ascii=False)}\n"
-        f"Ritmo orgánico de cambio de plano: cada {pace_min:.1f}s a {pace_max:.1f}s (cambia en pausas o cambios de idea; MÁXIMO {max_shots} planos en total).\n"
+        + (
+            "RITMO NARRATIVO DINÁMICO OBLIGATORIO (NO ritmo uniforme de PowerPoint):\n"
+            "- Alterna cortes RÁPIDOS (1.3-3.0s, `pacing_tier='fast'`) cuando la voz nombra modelos/entidades concretas, comparaciones o datos clave, "
+            "con planos SOSTENIDOS/LENTOS (5.0-11.0s, `pacing_tier='slow'`) cuando desarrolla reflexiones o explicaciones continuas sin cambiar de tema.\n"
+            "- Respeta los tiempos sugeridos de los tramos del guion; cambia SIEMPRE en pausas o giros narrativos.\n"
+            if use_dynamic_pacing
+            else f"Ritmo orgánico de cambio de plano: cada {pace_min:.1f}s a {pace_max:.1f}s (cambia en pausas o cambios de idea; MÁXIMO {max_shots} planos en total).\n"
+        )
+        + f"MÁXIMO {max_shots} planos en total.\n"
         f"Elementos PROHIBIDOS / ANACRONISMOS: {forbidden_str}\n"
         f"{card_instruction}\n\n"
         f"IMÁGENES PROPIAS DEL USUARIO (PRIORÍZALAS SIEMPRE QUE COINCIDA EL TEXTO):\n{img_manifest}\n\n"
@@ -551,9 +731,13 @@ def generate_storyboard(
         + "\n- Campos por shot: start (float), end (float), source_type ('custom_image'|'stock_video'|'stock_photo'|'archive_media'|'title_card'|'quote_card'), "
         "custom_image_id (si aplica), stock_query (2-4 palabras concretas en inglés), "
         "contextual_broll_query (2-4 palabras en inglés de escena neutra/ambiental 100% coherente con la época y el audio por si falla la principal), "
-        "visual_suggestion (sugerencia hiperespecífica en idioma del usuario), card_title (si tarjeta), reason (qué dice la voz en ese instante).\n\n"
+        "pacing_tier ('fast'|'medium'|'slow'), beat_intent ('entity_reveal'|'comparison'|'data_point'|'explanation'|'reflection'), "
+        "transition_style ('cut'|'crossfade'), visual_suggestion (sugerencia hiperespecífica en idioma del usuario), card_title (si tarjeta), reason (qué dice la voz en ese instante).\n\n"
         "GUION EDITADO CON TIEMPOS:\n"
-        + "\n".join(f"[{c['start']:.2f}s - {c['end']:.2f}s] {c['text']}" for c in chunks[:180])
+        + "\n".join(
+            f"[{c['start']:.2f}s - {c['end']:.2f}s | {c.get('pacing_tier', 'medium')}] {c['text']}"
+            for c in chunks[:180]
+        )
     )
 
     parsed_shots: list[StoryboardShot] = []
@@ -610,6 +794,18 @@ def generate_storyboard(
                 if stype == "custom_image"
                 else ("Tarjeta visual" if stype in ("title_card", "quote_card") else "")
             )
+            dur_sh = max(0.1, e_t - s_t)
+            raw_tier = str(item.get("pacing_tier") or "").strip().lower()
+            p_tier = raw_tier if raw_tier in ("fast", "medium", "slow") else (
+                "fast" if dur_sh <= 3.0 else ("slow" if dur_sh >= 5.0 else "medium")
+            )
+            b_intent = str(item.get("beat_intent") or "").strip()[:40] or (
+                "reflection" if p_tier == "slow" else "explanation"
+            )
+            tr_style = str(item.get("transition_style") or "").strip().lower()
+            if tr_style not in ("cut", "crossfade"):
+                tr_style = "crossfade" if p_tier == "slow" else "cut"
+            k_ents = _extract_visual_entities(spoken_ctx, bible)[:6]
             parsed_shots.append(
                 StoryboardShot(
                     id=f"shot_{idx:02d}",
@@ -628,6 +824,10 @@ def generate_storyboard(
                     visual_suggestion=v_sugg[:160],
                     review_status=r_status,
                     review_note=r_note,
+                    pacing_tier=p_tier,  # type: ignore[arg-type]
+                    beat_intent=b_intent,
+                    key_entities=k_ents,
+                    transition_style=tr_style,
                 )
             )
 
@@ -694,11 +894,21 @@ def build_manual_storyboard(
     """Create contiguous scene slots in red/manual_empty state with suggested stock queries for fast Review Inbox filling."""
     duration = clip.edl.edited_duration if clip.edl else max(1.0, clip.orig_end - clip.orig_start)
     is_vertical = clip.aspect_ratio == "9:16"
-    pace_min = max(1.5 if is_vertical else 2.5, profile.visual.short_cut_min_sec if is_vertical else profile.visual.long_cut_min_sec)
+    pace_min = max(1.2 if is_vertical else 2.5, profile.visual.short_cut_min_sec if is_vertical else profile.visual.long_cut_min_sec)
     pace_max = max(pace_min + 0.8, profile.visual.short_cut_max_sec if is_vertical else profile.visual.long_cut_max_sec)
-    chunks = _group_words_timed_chunks(clip.mapped_words, chunk_sec=(pace_min + pace_max) * 0.5)
+    if bool(getattr(profile.visual, "dynamic_narrative_pacing", True)) and clip.mapped_words:
+        chunks = _segment_narrative_visual_beats(
+            clip.mapped_words,
+            visual_bible=visual_bible,
+            is_short=is_vertical,
+            preset=str(getattr(profile.visual, "visual_pace_preset", "fast") or "fast"),
+            pace_min=pace_min,
+            pace_max=pace_max,
+        )
+    else:
+        chunks = _group_words_timed_chunks(clip.mapped_words, chunk_sec=(pace_min + pace_max) * 0.5)
     if not chunks:
-        chunks = [{"start": 0.0, "end": round(duration, 2), "text": clip.summary or "Narración principal"}]
+        chunks = [{"start": 0.0, "end": round(duration, 2), "text": clip.summary or "Narración principal", "pacing_tier": "medium", "beat_intent": "explanation", "key_entities": [], "transition_style": "cut"}]
 
     bible = visual_bible or {}
     fallback_query = str(bible.get("fallback_query") or "cinematic atmospheric scene")
@@ -764,6 +974,10 @@ def build_manual_storyboard(
                 visual_suggestion=v_sugg[:160],
                 review_status="red",
                 review_note=empty_note,
+                pacing_tier=ch.get("pacing_tier", "medium"),  # type: ignore[arg-type]
+                beat_intent=str(ch.get("beat_intent") or "explanation"),
+                key_entities=list(ch.get("key_entities") or _extract_visual_entities(spoken, bible)[:6]),
+                transition_style=str(ch.get("transition_style") or "cut"),
             )
         )
 
@@ -1166,11 +1380,21 @@ def build_my_folder_storyboard(
 
     duration = clip.edl.edited_duration if clip.edl else max(1.0, clip.orig_end - clip.orig_start)
     is_vertical = clip.aspect_ratio == "9:16"
-    pace_min = max(1.5 if is_vertical else 2.5, profile.visual.short_cut_min_sec if is_vertical else profile.visual.long_cut_min_sec)
+    pace_min = max(1.2 if is_vertical else 2.5, profile.visual.short_cut_min_sec if is_vertical else profile.visual.long_cut_min_sec)
     pace_max = max(pace_min + 0.8, profile.visual.short_cut_max_sec if is_vertical else profile.visual.long_cut_max_sec)
-    chunks = _group_words_timed_chunks(clip.mapped_words, chunk_sec=(pace_min + pace_max) * 0.5)
+    if bool(getattr(profile.visual, "dynamic_narrative_pacing", True)) and clip.mapped_words:
+        chunks = _segment_narrative_visual_beats(
+            clip.mapped_words,
+            visual_bible=visual_bible,
+            is_short=is_vertical,
+            preset=str(getattr(profile.visual, "visual_pace_preset", "fast") or "fast"),
+            pace_min=pace_min,
+            pace_max=pace_max,
+        )
+    else:
+        chunks = _group_words_timed_chunks(clip.mapped_words, chunk_sec=(pace_min + pace_max) * 0.5)
     if not chunks:
-        chunks = [{"start": 0.0, "end": round(duration, 2), "text": clip.summary or "Narración principal"}]
+        chunks = [{"start": 0.0, "end": round(duration, 2), "text": clip.summary or "Narración principal", "pacing_tier": "medium", "beat_intent": "explanation", "key_entities": [], "transition_style": "cut"}]
 
     bible = visual_bible or {}
     fallback_query = str(bible.get("fallback_query") or "cinematic atmospheric scene")
@@ -1357,6 +1581,10 @@ def build_my_folder_storyboard(
             use_contextual_stock=use_contextual_stock,
         )
 
+        ch_tier = ch.get("pacing_tier", "medium")
+        ch_intent = str(ch.get("beat_intent") or "explanation")
+        ch_ents = list(ch.get("key_entities") or _extract_visual_entities(spoken, bible)[:6])
+        ch_tr = str(ch.get("transition_style") or ("crossfade" if ch_tier == "slow" else "cut"))
         if chosen_photo is not None:
             raw_shots.append(
                 StoryboardShot(
@@ -1378,6 +1606,10 @@ def build_my_folder_storyboard(
                     ai_requested_visual=ai_req,
                     ai_decision_badge=ai_badge,
                     ai_decision_detail=ai_detail,
+                    pacing_tier=ch_tier,  # type: ignore[arg-type]
+                    beat_intent=ch_intent,
+                    key_entities=ch_ents,
+                    transition_style=ch_tr,
                 )
             )
         else:
@@ -1406,6 +1638,10 @@ def build_my_folder_storyboard(
                     ai_requested_visual=ai_req,
                     ai_decision_badge=ai_badge,
                     ai_decision_detail=ai_detail,
+                    pacing_tier=ch_tier,  # type: ignore[arg-type]
+                    beat_intent=ch_intent,
+                    key_entities=ch_ents,
+                    transition_style=ch_tr,
                 )
             )
 

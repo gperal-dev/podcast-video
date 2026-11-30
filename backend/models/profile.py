@@ -134,6 +134,8 @@ class VisualConfig(BaseModel):
         default_factory=lambda: list(DEFAULT_MEDIA_PROVIDERS)
     )
     enable_vlm_stock_check: bool = True
+    dynamic_narrative_pacing: bool = True
+    enable_screen_verification_audit: bool = True
     folder_missing_fallback: Literal["reuse_folder", "contextual_stock"] = "reuse_folder"
     enable_smooth_transitions: bool = True
     transition_sec: float = Field(default=0.25, ge=0.0, le=0.6)

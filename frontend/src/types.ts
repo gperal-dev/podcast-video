@@ -246,6 +246,8 @@ export interface VisualConfig {
   enable_public_domain_archives: boolean;
   allowed_media_providers?: MediaProviderId[];
   enable_vlm_stock_check: boolean;
+  dynamic_narrative_pacing?: boolean;
+  enable_screen_verification_audit?: boolean;
   folder_missing_fallback?: "reuse_folder" | "contextual_stock";
   enable_smooth_transitions: boolean;
   transition_sec: number;
@@ -676,6 +678,13 @@ export interface StoryboardShot {
   ai_requested_visual?: string;
   ai_decision_badge?: string;
   ai_decision_detail?: string;
+  pacing_tier?: "fast" | "medium" | "slow";
+  beat_intent?: string;
+  key_entities?: string[];
+  transition_style?: string;
+  verification_status?: "pending" | "verified" | "warning" | "failed";
+  verification_score?: number;
+  verification_note?: string;
 }
 
 export interface ReviewPoolItem {

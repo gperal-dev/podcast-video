@@ -568,8 +568,6 @@ class StockFetcher:
 
         if not valid_cands:
             return (None, None) if ambient_only else (top_cands[0], None)
-        if len(valid_cands) == 1 and not ambient_only:
-            return valid_cands[0], None
 
         sheet = _build_contact_sheet(thumb_bytes)
         bible_str = (
@@ -596,6 +594,7 @@ class StockFetcher:
             "Elige el candidato que MEJOR ilustra lo que dice el locutor en ese instante, con encuadre limpio, sin marcas de agua, sin texto molesto "
             "y 100% coherente con la época, el tono y la estética visual descrita para el episodio.\n"
             + ambient_rule
+            + "COMPROBACIÓN ESTRICTA SUBTÍTULO↔PANTALLA: Si lo que dice la voz menciona un modelo, objeto, vehículo o escenario específico y los candidatos muestran otro modelo distinto o algo que NO corresponde con el subtítulo, RECHÁZALOS (`selected=0`).\n"
             + "REGLA ESTRICTA DE COHERENCIA Y RELEVANCIA: Si el episodio pertenece a una época o estética concreta y TODOS los candidatos muestran "
             "elementos anacrónicos evidentes respecto a esa ambientación (pantallas modernas en tema histórico, oficinas actuales, etc.) o no tienen ninguna relación ni atmosférica ni temática con el audio, "
             "DEVUELVE `selected=0` y sugiere un `refined_query` visual o atmosférico neutro muy concreto en INGLÉS de 2 a 4 palabras acorde con esa época y el audio. Responde en JSON estricto."
@@ -749,17 +748,14 @@ class StockFetcher:
             )
             if arch_cands:
                 chosen = arch_cands[0]
-                q_toks = {w for w in re.findall(r"[a-z0-9]+", clean_query.lower()) if len(w) >= 4}
-                lbl_toks = set(re.findall(r"[a-z0-9]+", str(chosen.get("label") or "").lower()))
-                obvious_hit = len(arch_cands) <= 2 or (len(q_toks) > 0 and len(q_toks & lbl_toks) >= min(2, len(q_toks)))
-                if enable_vlm and llm and vlm_checks < max_vlm_checks and (not obvious_hit or ambient_only):
+                if enable_vlm and llm and vlm_checks < max_vlm_checks:
                     vlm_checks += 1
                     picked, _ = self._vlm_pick_best_candidate(
                         arch_cands, clean_query, spoken_context, bible, llm, ambient_only=ambient_only
                     )
                     if picked:
                         chosen = picked
-                    elif ambient_only:
+                    else:
                         chosen = None
                 if chosen is not None:
                     dl = self._download_candidate(chosen, clean_query, orientation, episode_scope=effective_scope)
@@ -861,7 +857,7 @@ class StockFetcher:
                     if refined_q and refined_q not in tried:
                         queries_to_try.insert(idx, refined_q)
                         continue
-                    if ambient_only:
+                    if idx < len(queries_to_try) or ambient_only:
                         continue
                 chosen = picked or cands[0]
             else:

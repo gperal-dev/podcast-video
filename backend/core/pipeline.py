@@ -91,6 +91,7 @@ from backend.core.visual_director import (
     build_my_folder_storyboard,
     generate_storyboard,
 )
+from backend.core.visual_verifier import verify_storyboard_screen_alignment
 from backend.models.job import (
     ClipCandidate,
     ClipMetadata,
@@ -3641,7 +3642,7 @@ class JobManager:
                                 prefer_type=pref_t,
                                 used_ids=used_snap,
                                 forbidden_keywords=profile.visual.forbidden_stock_keywords,
-                                spoken_context=sh_obj.reason,
+                                spoken_context=sh_obj.spoken_text or sh_obj.reason,
                                 visual_bible=job.visual_bible,
                                 llm=get_llm(),
                                 enable_vlm=profile.visual.enable_vlm_stock_check,
@@ -3743,6 +3744,47 @@ class JobManager:
                                         items_total=total_shots,
                                     )
                                     self._save_job(job)
+
+                        # Double-verify rendered frames against exact spoken subtitles and repair mismatches
+                        if getattr(profile.visual, "enable_screen_verification_audit", True):
+                            try:
+                                ver_profile = profile.model_copy(
+                                    update={
+                                        "image_source_mode": eff_img_source,
+                                        "render_policy": eff_render_policy,
+                                    }
+                                )
+                                ver_stats = verify_storyboard_screen_alignment(
+                                    storyboard=sb,
+                                    profile=ver_profile,
+                                    llm=get_llm(),
+                                    stock_fetcher=fetcher,
+                                    visual_bible=job.visual_bible,
+                                    episode_name=job.episode_name,
+                                    settings=self.settings,
+                                    episode_scope=draft_cache_key,
+                                    used_asset_ids=episode_used_ids,
+                                    allowed_providers=active_provs,
+                                )
+                                sync_cost()
+                                if ver_stats.get("checked", 0) > 0 or ver_stats.get("failed", 0) > 0:
+                                    self._append_log(
+                                        job,
+                                        f"[{clip.id}] Verificación visual subtítulo↔pantalla: "
+                                        f"{ver_stats['verified']} OK, {ver_stats['repaired']} autocorregido(s), "
+                                        f"{ver_stats['warning']} aviso(s), {ver_stats['failed']} fallo(s).",
+                                        level="warning" if ver_stats.get("failed", 0) > 0 else "info",
+                                        log_cb=log_cb,
+                                    )
+                                self._save_job(job)
+                            except Exception as ver_exc:
+                                self._append_log(
+                                    job,
+                                    f"[{clip.id}] Auditoría visual omitida por error puntual: {ver_exc}",
+                                    level="warning",
+                                    log_cb=log_cb,
+                                )
+
                         # Include CC-BY background music attribution if active
                         _, bgm_audit_p4, _ = self._resolve_job_bg_music(job, profile)
                         if bgm_audit_p4 and not any(a.get("shot_id") == "bgm" for a in clip.visual_credits_audit):

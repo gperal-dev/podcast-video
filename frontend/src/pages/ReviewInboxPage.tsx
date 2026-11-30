@@ -2278,6 +2278,48 @@ export function ReviewInboxPage({
                                         <StatusDot color={meta.color} />
                                         {meta.label}
                                       </span>
+                                      {shot.pacing_tier && (
+                                        <span
+                                          className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                          style={{
+                                            backgroundColor: "rgba(255,255,255,0.06)",
+                                            color: "var(--ink-secondary)",
+                                          }}
+                                          title={shot.beat_intent ? `Intención narrativa: ${shot.beat_intent}` : "Ritmo del plano"}
+                                        >
+                                          {shot.pacing_tier === "fast"
+                                            ? "⚡ Corte rápido"
+                                            : shot.pacing_tier === "slow"
+                                              ? "🌊 Plano lento"
+                                              : "🎬 Medio"}
+                                        </span>
+                                      )}
+                                      {shot.verification_status && shot.verification_status !== "pending" && (
+                                        <span
+                                          className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                          style={{
+                                            backgroundColor:
+                                              shot.verification_status === "verified"
+                                                ? "rgba(34,197,94,0.14)"
+                                                : shot.verification_status === "warning"
+                                                  ? "rgba(234,179,8,0.16)"
+                                                  : "rgba(239,68,68,0.16)",
+                                            color:
+                                              shot.verification_status === "verified"
+                                                ? "#4ade80"
+                                                : shot.verification_status === "warning"
+                                                  ? "#facc15"
+                                                  : "#f87171",
+                                          }}
+                                          title={shot.verification_note || "Estado de auditoría subtítulo↔pantalla"}
+                                        >
+                                          {shot.verification_status === "verified"
+                                            ? "✓ Verificado"
+                                            : shot.verification_status === "warning"
+                                              ? "⚠ Revisar encaje"
+                                              : "✕ Desajuste"}
+                                        </span>
+                                      )}
                                     </div>
                                     <span
                                       className="font-mono text-[11px] font-semibold tabular-nums"
@@ -2286,6 +2328,21 @@ export function ReviewInboxPage({
                                       {formatDuration(shot.start)}–{formatDuration(shot.end)}
                                     </span>
                                   </div>
+                                  {shot.verification_note && shot.verification_status && shot.verification_status !== "verified" && (
+                                    <div
+                                      className="rounded px-2 py-1 text-[10px] font-medium"
+                                      style={{
+                                        backgroundColor:
+                                          shot.verification_status === "failed"
+                                            ? "rgba(239,68,68,0.12)"
+                                            : "rgba(234,179,8,0.12)",
+                                        color:
+                                          shot.verification_status === "failed" ? "#fca5a5" : "#fde047",
+                                      }}
+                                    >
+                                      Auditoría visual: {shot.verification_note}
+                                    </div>
+                                  )}
 
                                   <div
                                     className="text-sm font-bold leading-snug"

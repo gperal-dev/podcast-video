@@ -147,6 +147,8 @@ function buildBlankProfile(template?: PodcasterProfile): PodcasterProfile {
       enable_public_domain_archives: true,
       allowed_media_providers: ["custom_images", "pexels", "pixabay", "wikimedia_commons", "internet_archive"],
       enable_vlm_stock_check: true,
+      dynamic_narrative_pacing: true,
+      enable_screen_verification_audit: true,
       folder_missing_fallback: "reuse_folder",
       enable_smooth_transitions: true,
       transition_sec: 0.25,

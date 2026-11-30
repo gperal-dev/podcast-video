@@ -1973,6 +1973,46 @@ export function ProjectAdvancedConfig({
                 );
               })}
             </div>
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              <label className="studio-card-subtle flex cursor-pointer items-start gap-2.5 p-2.5">
+                <input
+                  type="checkbox"
+                  checked={draft.visual.dynamic_narrative_pacing ?? true}
+                  onChange={(e) =>
+                    onChange({
+                      ...draft,
+                      visual: { ...draft.visual, dynamic_narrative_pacing: e.target.checked },
+                    })
+                  }
+                  className="mt-0.5"
+                />
+                <span className="text-[12px]">
+                  <strong style={{ color: "var(--ink-primary)" }}>Ritmo narrativo dinámico (sin efecto PowerPoint)</strong>
+                  <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                    Alterna cortes rápidos (1.2–3s) en datos/modelos con planos largos en reflexiones.
+                  </span>
+                </span>
+              </label>
+              <label className="studio-card-subtle flex cursor-pointer items-start gap-2.5 p-2.5">
+                <input
+                  type="checkbox"
+                  checked={draft.visual.enable_screen_verification_audit ?? true}
+                  onChange={(e) =>
+                    onChange({
+                      ...draft,
+                      visual: { ...draft.visual, enable_screen_verification_audit: e.target.checked },
+                    })
+                  }
+                  className="mt-0.5"
+                />
+                <span className="text-[12px]">
+                  <strong style={{ color: "var(--ink-primary)" }}>Doble auditoría visual subtítulo↔pantalla</strong>
+                  <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                    Verifica fotogramas reales contra lo hablado y autocorrige desajustes o anacronismos.
+                  </span>
+                </span>
+              </label>
+            </div>
           </fieldset>
 
           {/* Media providers & forbidden stock words */}

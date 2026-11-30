@@ -164,6 +164,13 @@ class StoryboardShot(BaseModel):
     image_history: list[dict[str, Any]] = Field(default_factory=list)
     image_redo: list[dict[str, Any]] = Field(default_factory=list)
     ai_decision_detail: str = ""
+    pacing_tier: Literal["fast", "medium", "slow"] = "medium"
+    beat_intent: str = ""
+    key_entities: list[str] = Field(default_factory=list)
+    transition_style: str = "cut"
+    verification_status: Literal["pending", "verified", "warning", "failed"] = "pending"
+    verification_score: float = 0.0
+    verification_note: str = ""
 
 
 class StoryboardPlan(BaseModel):
