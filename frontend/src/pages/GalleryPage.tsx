@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Copy, Check, Download, Film, FolderOpen, Play, ShieldCheck, X } from "lucide-react";
+import { AlertTriangle, Copy, Check, Download, Film, FolderOpen, Play, ShieldCheck, Type, X } from "lucide-react";
 import { api, clipTypeLabel, formatDuration } from "../api/client";
 import type { GalleryItem } from "../types";
 
@@ -14,6 +14,7 @@ export function GalleryPage({ onAnnounce }: GalleryPageProps) {
   const [typeFilter, setTypeFilter] = useState("all");
   const [selectedItem, setSelectedItem] = useState<GalleryItem | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [burningVideoUrl, setBurningVideoUrl] = useState<string | null>(null);
 
   const dialogRef = useRef<HTMLDialogElement>(null);
 
@@ -85,6 +86,25 @@ export function GalleryPage({ onAnnounce }: GalleryPageProps) {
     setCopiedKey(key);
     onAnnounce("Texto copiado al portapapeles.");
     window.setTimeout(() => setCopiedKey(null), 1500);
+  };
+
+  const handleBurnSubtitles = async (item: GalleryItem) => {
+    if (item.burned_subtitles !== false) return;
+    setBurningVideoUrl(item.video_url);
+    try {
+      const res = await api.burnVideoSubtitles(item.video_url, item.profile_id || undefined);
+      await loadGallery();
+      setSelectedItem((prev) =>
+        prev && prev.video_url === item.video_url
+          ? { ...prev, burned_subtitles: true, video_url: res.video_url }
+          : prev,
+      );
+      onAnnounce("Subtítulos añadidos correctamente al vídeo.");
+    } catch (err) {
+      onAnnounce(err instanceof Error ? err.message : "No se pudieron añadir los subtítulos.");
+    } finally {
+      setBurningVideoUrl(null);
+    }
   };
 
   return (
@@ -245,9 +265,22 @@ export function GalleryPage({ onAnnounce }: GalleryPageProps) {
                   )}
                 </div>
 
-                <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
                   <span className="truncate text-[11px] text-slate-500">{item.episode_name}</span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={item.burned_subtitles !== false || burningVideoUrl === item.video_url}
+                      onClick={() => handleBurnSubtitles(item)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Type className="h-3.5 w-3.5" aria-hidden="true" />
+                      {burningVideoUrl === item.video_url
+                        ? "Subtitulando..."
+                        : item.burned_subtitles === false
+                          ? "Añadir subtítulos"
+                          : "Con subtítulos"}
+                    </button>
                     <a
                       href={`${item.video_url}?download=1`}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"

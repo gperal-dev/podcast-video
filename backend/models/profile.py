@@ -9,6 +9,10 @@ from pydantic import BaseModel, Field, model_validator
 
 
 AspectRatio = Literal["9:16", "16:9", "1:1"]
+ProjectType = Literal["podcast_repurposing", "content_creation"]
+ImageSourceMode = Literal["stock_auto", "my_folder", "manual"]
+RenderPolicy = Literal["autopilot", "pause_for_review"]
+ContentAspectMode = Literal["auto_by_duration", "9:16", "16:9", "1:1"]
 ImagePriority = Literal["alta", "media", "baja"]
 ImageDisplayMode = Literal["fullscreen_zoom", "pip_overlay", "watermark", "outro_cta"]
 VisualHookStyle = Literal["kinetic_fullscreen", "editorial_card", "bold_minimal"]
@@ -16,8 +20,19 @@ MediaProviderId = Literal["custom_images", "pexels", "pixabay", "wikimedia_commo
 TTSEngineId = Literal["edge_tts", "openrouter_audio", "offline_local"]
 IntroCurtainBgMode = Literal["blurred_clip_video", "solid_gradient", "custom_image"]
 IntroCurtainDisplayMode = Literal["multi_phrase", "single_screen"]
-IntroCurtainMode = Literal["auto_if_needed", "always"]
+IntroCurtainMode = Literal["off", "auto_if_needed", "always"]
+IntroCurtainPresentation = Literal["tts_curtain", "visual_banner_no_voice", "visual_card_silent"]
 OutroAudioMode = Literal["no_overlap_lcut", "duck_podcast_bg"]
+ContentFocusPreset = Literal[
+    "auto_default",
+    "humor_jokes",
+    "specific_topic",
+    "autobiography_stories",
+    "educational_insights",
+    "debate_opinions",
+    "custom",
+]
+FocusStrictness = Literal["prefer", "strict"]
 
 DEFAULT_INTRO_HOOK_TEMPLATES: list[str] = [
     "auto",
@@ -99,16 +114,18 @@ class VisualConfig(BaseModel):
 
     visual_tone: str = "oscuro cinematográfico"
     forbidden_stock_keywords: list[str] = Field(default_factory=lambda: ["watermarked", "cartoon", "3d text"])
-    short_cut_min_sec: float = Field(default=3.5, ge=1.0, le=10.0)
-    short_cut_max_sec: float = Field(default=6.0, ge=1.5, le=15.0)
-    long_cut_min_sec: float = Field(default=7.0, ge=2.0, le=20.0)
-    long_cut_max_sec: float = Field(default=12.0, ge=3.0, le=30.0)
+    visual_pace_preset: Literal["ultra_fast", "fast", "balanced", "relaxed"] = "fast"
+    short_cut_min_sec: float = Field(default=2.5, ge=1.0, le=10.0)
+    short_cut_max_sec: float = Field(default=4.0, ge=1.5, le=15.0)
+    long_cut_min_sec: float = Field(default=4.5, ge=2.0, le=20.0)
+    long_cut_max_sec: float = Field(default=6.8, ge=3.0, le=30.0)
 
     enable_public_domain_archives: bool = True
     allowed_media_providers: list[MediaProviderId] = Field(
         default_factory=lambda: list(DEFAULT_MEDIA_PROVIDERS)
     )
     enable_vlm_stock_check: bool = True
+    folder_missing_fallback: Literal["reuse_folder", "contextual_stock"] = "reuse_folder"
     enable_smooth_transitions: bool = True
     transition_sec: float = Field(default=0.25, ge=0.0, le=0.6)
 
@@ -121,6 +138,7 @@ class VisualConfig(BaseModel):
 class SubtitleStyleConfig(BaseModel):
     """ASS subtitle styling, karaoke highlight colors, visual hook, and speaker palette."""
 
+    enabled: bool = True
     font_name: str = "Montserrat ExtraBold"
     font_file: str = "Montserrat-ExtraBold.ttf"
     font_size_short: int = Field(default=68, ge=24, le=140)
@@ -164,10 +182,12 @@ class SubtitleStyleConfig(BaseModel):
 
 
 class IntroCurtainConfig(BaseModel):
-    """Configurable opening curtain (visual hook screen + AI voice narration)."""
+    """Configurable opening curtain (visual hook screen, silent banner/card, or AI voice narration)."""
 
     enabled: bool = True
     mode: IntroCurtainMode = "auto_if_needed"
+    presentation_mode: IntroCurtainPresentation = "tts_curtain"
+    banner_duration_sec: float = Field(default=4.5, ge=2.0, le=8.0)
     apply_to_shorts: bool = True
     apply_to_medium: bool = True
     apply_to_long: bool = True
@@ -194,6 +214,19 @@ class IntroCurtainConfig(BaseModel):
     transition_sfx: bool = True
     min_sec: float = Field(default=2.2, ge=1.2, le=6.0)
     max_sec: float = Field(default=6.2, ge=2.0, le=8.0)
+
+    @model_validator(mode="after")
+    def _sync_intro_curtain_flags(self) -> "IntroCurtainConfig":
+        if self.mode == "off":
+            self.enabled = False
+        elif not self.enabled:
+            self.mode = "off"
+        if self.presentation_mode == "tts_curtain" and not self.tts_enabled:
+            if "presentation_mode" not in self.model_fields_set:
+                self.presentation_mode = "visual_card_silent"
+        elif self.presentation_mode in ("visual_banner_no_voice", "visual_card_silent"):
+            self.tts_enabled = False
+        return self
 
 
 class OutroCurtainConfig(BaseModel):
@@ -236,14 +269,30 @@ class PodcasterProfile(BaseModel):
     id: str
     name: str
     podcast_name: str
+    project_type: ProjectType = "podcast_repurposing"
+    image_source_mode: ImageSourceMode = "stock_auto"
+    photos_folder_path: Optional[str] = None
+    render_policy: RenderPolicy = "autopilot"
+    content_aspect_mode: ContentAspectMode = "auto_by_duration"
+    channel_users: list[str] = Field(default_factory=list)
+    platforms: list[str] = Field(default_factory=list)
     target_platform: str = "iVoox / Spotify / YouTube"
     language: str = "es"
     niche_description: str = ""
+    focus_topics: list[str] = Field(default_factory=list)
+    content_focus_preset: ContentFocusPreset = "auto_default"
+    user_focus_prompt: str = ""
+    focus_strictness: FocusStrictness = "prefer"
     show_tone: str = "conversacional, directo y entretenido"
     editorial_instructions: str = (
         "Prioriza confesiones personales, opiniones polémicas bien argumentadas, "
         "datos sorprendentes, giros narrativos inesperados y consejos accionables."
     )
+    watch_folder: Optional[str] = None
+    watch_enabled: bool = False
+    watch_processed_folder: Optional[str] = None
+    cover_image: Optional[str] = None
+    folder_group: Optional[str] = None
 
     quotas: QuotaConfig = Field(default_factory=QuotaConfig)
     audio: AudioEditConfig = Field(default_factory=AudioEditConfig)
@@ -255,3 +304,15 @@ class PodcasterProfile(BaseModel):
 
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    @model_validator(mode="after")
+    def _enforce_project_policies(self) -> "PodcasterProfile":
+        if self.image_source_mode == "manual":
+            self.render_policy = "pause_for_review"
+        if self.project_type == "content_creation":
+            self.intro_curtain.enabled = False
+            self.intro_curtain.mode = "off"
+            self.outro_curtain.enabled = False
+            if self.subtitles.cta_text == "Escucha el episodio completo en iVoox y Spotify":
+                self.subtitles.cta_text = ""
+        return self

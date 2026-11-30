@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from analytics_studio.exporter import export_job_report, import_all_historical_jobs
+from backend.core.fs_utils import atomic_write_text
 
 _NOTES_LOCK = threading.Lock()
 
@@ -105,9 +106,7 @@ def create_analytics_app(base_dir: Optional[Path] = None) -> FastAPI:
                 "note": str(payload.note or "").strip()[:2000],
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
-            tmp = _notes_path().with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(notes, indent=2, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(_notes_path())
+            atomic_write_text(_notes_path(), json.dumps(notes, indent=2, ensure_ascii=False), encoding="utf-8")
             saved = job_notes[key_clip]
         return JSONResponse({"ok": True, "job_id": payload.job_id, "clip_id": key_clip, "entry": saved})
 

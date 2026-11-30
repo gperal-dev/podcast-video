@@ -1,0 +1,17 @@
+{
+  "archive_id": "documental_espacial_20261130_115115",
+  "original_profile_id": "documental_espacial",
+  "name": "Documental espacial",
+  "podcast_name": "pacex",
+  "deleted_at": "2026-11-30T11:51:15.330546+00:00",
+  "watch_folder": null,
+  "watch_processed_folder": null,
+  "input_folder": null,
+  "output_folders": [
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\2026-11-28_intento_3",
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\2026-11-28_intento_2",
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\2026-11-28_prueba_2",
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\2026-11-28_episodio_1"
+  ],
+  "jobs_count": 4
+}

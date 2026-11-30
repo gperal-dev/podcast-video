@@ -1,0 +1,16 @@
+{
+  "archive_id": "ejemplo_podcast_20261130_115117",
+  "original_profile_id": "ejemplo_podcast",
+  "name": "Podcast Principal (Ejemplo)",
+  "podcast_name": "Podcast Principal",
+  "deleted_at": "2026-11-30T11:51:17.773922+00:00",
+  "watch_folder": null,
+  "watch_processed_folder": null,
+  "input_folder": null,
+  "output_folders": [
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\prueba 9",
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\2026-11-23_prueba",
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\2026-11-22_prueba"
+  ],
+  "jobs_count": 30
+}

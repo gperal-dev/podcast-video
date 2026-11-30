@@ -1,0 +1,21 @@
+{
+  "archive_id": "podcast_2_20261130_115124",
+  "original_profile_id": "podcast_2",
+  "name": "Podcast 2",
+  "podcast_name": "Podcast 2",
+  "deleted_at": "2026-11-30T11:51:24.047405+00:00",
+  "watch_folder": "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\input\\podcast_2",
+  "watch_processed_folder": null,
+  "input_folder": "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\input\\podcast_2",
+  "output_folders": [
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\prueba 8 semi",
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\prueba 8",
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\prueba 7",
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\prueba 6",
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\2026-11-23_prueba4",
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\2026-11-23_episodio_2",
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\2026-11-23_prueba_3",
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\2026-11-22_intento_2"
+  ],
+  "jobs_count": 13
+}

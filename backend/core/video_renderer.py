@@ -8,7 +8,9 @@ import shutil
 import subprocess
 import tempfile
 import textwrap
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -17,6 +19,11 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from backend.config import Settings, get_settings
 from backend.core.audio_analyzer import get_audio_duration
 from backend.core.diagnostics import detect_ffmpeg_capabilities
+from backend.core.image_utils import (
+    BROWSER_NEEDS_TRANSCODE_EXTENSIONS,
+    IMAGE_FILE_EXTENSIONS,
+    open_image_normalized,
+)
 from backend.core.openrouter_client import OpenRouterClient
 from backend.core.profile_store import ProfileStore
 from backend.core.transcriber import DANGLING_END_WORDS, _norm_last_word
@@ -294,12 +301,132 @@ def render_overlay_banner_png(
     return output_png
 
 
+def render_context_banner_png(
+    output_png: Path,
+    width: int,
+    height: int,
+    text: str,
+    badge_text: str = "CONTEXTO",
+    font_path: Optional[Path] = None,
+    bg_rgba: tuple[int, int, int, int] = (14, 17, 25, 224),
+    accent_hex: str = "#FFD400",
+) -> Path:
+    """Render a top safe-zone context banner PNG (no-voice visual curtain over real audio at t=0)."""
+    output_png.parent.mkdir(parents=True, exist_ok=True)
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    is_vertical = height > width
+    is_square = height == width
+    fsize = max(28, int(width * (0.033 if is_vertical else 0.025)))
+    badge_fsize = max(18, int(fsize * 0.56))
+    font = _load_pil_font(font_path, fsize)
+    badge_font = _load_pil_font(font_path, badge_fsize)
+
+    wrap_cols = 28 if is_vertical else (36 if is_square else 52)
+    clean_text = " ".join(str(text or "").split())
+    wrapped = "\n".join(textwrap.wrap(clean_text, width=wrap_cols)[:3])
+
+    bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, align="center", spacing=8)
+    tw = max(1, bbox[2] - bbox[0])
+    th = max(1, bbox[3] - bbox[1])
+
+    badge_clean = " ".join(str(badge_text or "").split()).upper()
+    badge_h = 0
+    badge_w = 0
+    if badge_clean:
+        bb_b = draw.textbbox((0, 0), badge_clean, font=badge_font)
+        badge_w = (bb_b[2] - bb_b[0]) + 28
+        badge_h = (bb_b[3] - bb_b[1]) + 14
+
+    pad_x = 34 if is_vertical else 42
+    pad_y = 20
+    top_gap = (badge_h + 10) if badge_clean else 0
+    max_box_w = int(width * (0.90 if is_vertical else 0.80))
+    box_w = min(max_box_w, max(tw + pad_x * 2, badge_w + pad_x * 2))
+    box_h = th + pad_y * 2 + top_gap
+    bx = (width - box_w) // 2
+
+    # Safe zones avoiding social platform chrome (9:16 top bar) and bottom subtitles (subs.ass)
+    if is_vertical:
+        by = int(height * 0.12)
+    elif is_square:
+        by = int(height * 0.065)
+    else:
+        by = int(height * 0.055)
+
+    draw.rounded_rectangle(
+        [(bx, by), (bx + box_w, by + box_h)],
+        radius=20,
+        fill=bg_rgba,
+        outline=accent_hex,
+        width=3,
+    )
+
+    text_top = by + pad_y
+    if badge_clean:
+        pill_x = (width - badge_w) // 2
+        pill_y = by + 12
+        draw.rounded_rectangle(
+            [(pill_x, pill_y), (pill_x + badge_w, pill_y + badge_h)],
+            radius=999,
+            fill=accent_hex,
+        )
+        bb_b = draw.textbbox((0, 0), badge_clean, font=badge_font)
+        bw_txt = bb_b[2] - bb_b[0]
+        draw.text((pill_x + (badge_w - bw_txt) // 2, pill_y + 5), badge_clean, font=badge_font, fill="#101218")
+        text_top = pill_y + badge_h + 10
+
+    tx = (width - tw) // 2
+    draw.multiline_text((tx, text_top), wrapped, font=font, fill="#FFFFFF", align="center", spacing=8)
+    canvas.save(output_png, "PNG")
+    return output_png
+
+
 def _prepare_prescaled_image(src_img: Path, dst_png: Path, target_w: int, target_h: int) -> Path:
     """Resize/crop static image cleanly with EXIF correction for smooth jitter-free Ken Burns."""
-    img = ImageOps.exif_transpose(Image.open(src_img)).convert("RGB")
+    img = open_image_normalized(src_img).convert("RGB")
     fitted = ImageOps.fit(img, (target_w, target_h), method=Image.Resampling.LANCZOS)
     fitted.save(dst_png, "PNG")
     return dst_png
+
+
+def _build_ken_burns_vf(
+    frames: int,
+    width: int,
+    height: int,
+    shot_idx: int = 0,
+    zoom_amount: float = 0.12,
+) -> str:
+    """Build a continuous, non-freezing Ken Burns zoompan filter expression for the full shot duration."""
+    denom = max(1, frames - 1)
+    p = f"min(on/{denom},1)"
+    mode = abs(int(shot_idx)) % 4
+    z_max = round(1.0 + zoom_amount, 4)
+    if mode == 0:
+        # Smooth continuous zoom-in (center)
+        z_expr = f"1.0+{zoom_amount:.4f}*{p}"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif mode == 1:
+        # Smooth continuous zoom-out (center)
+        z_expr = f"{z_max:.4f}-{zoom_amount:.4f}*{p}"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif mode == 2:
+        # Gentle zoom + slow pan left -> right
+        z_expr = f"1.06+0.08*{p}"
+        x_expr = f"(iw-iw/zoom)*(0.20+0.60*{p})"
+        y_expr = "ih/2-(ih/zoom/2)"
+    else:
+        # Gentle zoom + slow pan right -> left
+        z_expr = f"1.06+0.08*{p}"
+        x_expr = f"(iw-iw/zoom)*(0.80-0.60*{p})"
+        y_expr = "ih/2-(ih/zoom/2)"
+    return (
+        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':"
+        f"d={frames}:s={width}x{height}:fps=30,setsar=1"
+    )
 
 
 def _render_single_shot(
@@ -315,6 +442,7 @@ def _render_single_shot(
     highlight_color: str,
     custom_image_path: Optional[Path] = None,
     dur_override: Optional[float] = None,
+    shot_idx: int = 0,
 ) -> Path:
     """Render one contiguous storyboard shot to a normalized 30fps MP4 segment."""
     dur = max(0.3, round(dur_override if dur_override is not None else (shot.end - shot.start), 3))
@@ -332,14 +460,10 @@ def _render_single_shot(
             font_path=font_path,
             accent_hex=highlight_color,
         )
-        base_args = ["-loop", "1", "-i", str(card_png)]
-        vf = (
-            f"zoompan=z='min(zoom+0.0007,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s={width}x{height}:fps=30,setsar=1"
-        )
+        vf = _build_ken_burns_vf(frames, width, height, shot_idx=0, zoom_amount=0.07)
         _run_ffmpeg_with_fallback(
             ffmpeg_path,
-            base_args,
+            ["-i", str(card_png)],
             ["-vf", vf, "-t", f"{dur:.3f}", "-an", str(shot_out)],
             encoder,
             threads,
@@ -352,7 +476,7 @@ def _render_single_shot(
             pip_png = temp_dir / f"{shot.id}_pip.png"
             pip_w = int(width * 0.44)
             pip_h = int(pip_w * 0.75)
-            pil_img = ImageOps.exif_transpose(Image.open(custom_image_path)).convert("RGBA")
+            pil_img = open_image_normalized(custom_image_path).convert("RGBA")
             fitted = ImageOps.fit(pil_img, (pip_w, pip_h), method=Image.Resampling.LANCZOS)
             # Rounded border frame
             framed = Image.new("RGBA", (pip_w + 16, pip_h + 16), (255, 255, 255, 235))
@@ -361,8 +485,12 @@ def _render_single_shot(
 
             x_pos = "(W-w)/2" if width <= height else "W-w-60"
             y_pos = "int(H*0.14)" if width <= height else "60"
-            if media_path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
-                bg_args = ["-loop", "1", "-i", str(media_path), "-loop", "1", "-i", str(pip_png)]
+            if media_path.suffix.lower() in IMAGE_FILE_EXTENSIONS:
+                bg_src = media_path
+                if media_path.suffix.lower() in BROWSER_NEEDS_TRANSCODE_EXTENSIONS:
+                    bg_src = temp_dir / f"{shot.id}_pip_bg.png"
+                    _prepare_prescaled_image(media_path, bg_src, width, height)
+                bg_args = ["-loop", "1", "-i", str(bg_src), "-loop", "1", "-i", str(pip_png)]
             else:
                 bg_args = ["-stream_loop", "-1", "-i", str(media_path), "-loop", "1", "-i", str(pip_png)]
             fc = (
@@ -381,14 +509,13 @@ def _render_single_shot(
 
         # Fullscreen Ken Burns (also used for outro_cta)
         pre_png = temp_dir / f"{shot.id}_pre.png"
-        _prepare_prescaled_image(custom_image_path, pre_png, int(width * 1.12), int(height * 1.12))
-        vf = (
-            f"zoompan=z='min(zoom+0.0008,1.10)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s={width}x{height}:fps=30,setsar=1"
-        )
+        pre_w = (int(width * 1.40) // 2) * 2
+        pre_h = (int(height * 1.40) // 2) * 2
+        _prepare_prescaled_image(custom_image_path, pre_png, pre_w, pre_h)
+        vf = _build_ken_burns_vf(frames, width, height, shot_idx=shot_idx, zoom_amount=0.12)
         _run_ffmpeg_with_fallback(
             ffmpeg_path,
-            ["-loop", "1", "-i", str(pre_png)],
+            ["-i", str(pre_png)],
             ["-vf", vf, "-t", f"{dur:.3f}", "-an", str(shot_out)],
             encoder,
             threads,
@@ -397,16 +524,15 @@ def _render_single_shot(
 
     # Stock video, stock photo, or verified public domain archive media
     if media_path and media_path.exists():
-        if media_path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}:
+        if media_path.suffix.lower() in IMAGE_FILE_EXTENSIONS:
             pre_png = temp_dir / f"{shot.id}_stock.png"
-            _prepare_prescaled_image(media_path, pre_png, int(width * 1.12), int(height * 1.12))
-            vf = (
-                f"zoompan=z='min(zoom+0.0007,1.10)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-                f"d={frames}:s={width}x{height}:fps=30,setsar=1"
-            )
+            pre_w = (int(width * 1.40) // 2) * 2
+            pre_h = (int(height * 1.40) // 2) * 2
+            _prepare_prescaled_image(media_path, pre_png, pre_w, pre_h)
+            vf = _build_ken_burns_vf(frames, width, height, shot_idx=shot_idx, zoom_amount=0.12)
             _run_ffmpeg_with_fallback(
                 ffmpeg_path,
-                ["-loop", "1", "-i", str(pre_png)],
+                ["-i", str(pre_png)],
                 ["-vf", vf, "-t", f"{dur:.3f}", "-an", str(shot_out)],
                 encoder,
                 threads,
@@ -1468,6 +1594,165 @@ def _render_outro_window_png(
     return out_png
 
 
+def _wrap_text_to_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+) -> list[str]:
+    """Word-wrap `text` greedily so every rendered line fits within `max_width` pixels."""
+    words = [w for w in str(text or "").split() if w]
+    if not words:
+        return []
+    lines: list[str] = []
+    cur = words[0]
+    for w in words[1:]:
+        cand = f"{cur} {w}"
+        bb = draw.textbbox((0, 0), cand, font=font)
+        if (bb[2] - bb[0]) <= max_width:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = w
+    lines.append(cur)
+    return lines
+
+
+def _render_content_hook_block(
+    clip: ClipCandidate,
+    profile: PodcasterProfile,
+    tmp_dir: Path,
+    width: int,
+    height: int,
+    cfg: Settings,
+    encoder: str,
+    font_path: Optional[Path],
+) -> Optional[Path]:
+    """Render standalone opening hook block for content_creation clips (custom image or standard card + audio)."""
+    from PIL import Image, ImageDraw, ImageOps
+
+    hook = getattr(clip, "content_hook", None)
+    if hook is None or not hook.enabled or not hook.audio_path:
+        return None
+    audio_file = Path(hook.audio_path)
+    if not audio_file.exists():
+        return None
+
+    dur_sec = max(1.0, float(hook.audio_duration_sec or 0.0))
+    try:
+        probed = get_audio_duration(audio_file, cfg)
+        if probed > 0.2:
+            dur_sec = probed
+    except Exception:
+        pass
+
+    ov = hook.style_override or {}
+    use_defaults = ov.get("use_project_defaults", True) if isinstance(ov, dict) else True
+    bg_hex = (
+        profile.subtitles.visual_hook_bg_color
+        if use_defaults or not ov.get("bg_color")
+        else str(ov.get("bg_color"))
+    )
+    text_hex = (
+        profile.subtitles.visual_hook_text_color
+        if use_defaults or not ov.get("text_color")
+        else str(ov.get("text_color"))
+    )
+    accent_hex = (
+        profile.subtitles.visual_hook_accent_color
+        if use_defaults or not ov.get("accent_color")
+        else str(ov.get("accent_color"))
+    )
+
+    hook_png = tmp_dir / "content_hook_card.png"
+    hook_text = (hook.text or hook.suggested_text or "").strip()
+
+    if hook.visual_mode == "custom_image" and hook.image_path and Path(hook.image_path).exists():
+        with Image.open(hook.image_path) as im:
+            rgb_im = ImageOps.exif_transpose(im).convert("RGB")
+            canvas = ImageOps.fit(rgb_im, (width, height), method=Image.Resampling.LANCZOS).convert("RGBA")
+        if hook_text:
+            grad_h = int(height * 0.36)
+            grad = _render_gradient_rgba(width, grad_h, bg_hex, bg_hex, 0.72)
+            canvas.alpha_composite(grad, (0, height - grad_h))
+            draw = ImageDraw.Draw(canvas)
+            f_size = max(32, int(width * (0.044 if width <= height else 0.032)))
+            f_main = _load_pil_font(font_path, f_size)
+            lines = _wrap_text_to_width(draw, hook_text.upper(), f_main, int(width * 0.84))[:4]
+            total_h = len(lines) * int(f_size * 1.25)
+            y_cur = height - total_h - int(height * 0.08)
+            txt_rgb = _hex_to_rgb(text_hex, (255, 255, 255))
+            for ln in lines:
+                bb = draw.textbbox((0, 0), ln, font=f_main)
+                lw = bb[2] - bb[0]
+                x_cur = (width - lw) // 2
+                draw.text((x_cur, y_cur), ln, font=f_main, fill=(*txt_rgb, 255), stroke_width=3, stroke_fill=(0, 0, 0, 230))
+                y_cur += int(f_size * 1.25)
+        canvas.convert("RGB").save(hook_png, "PNG")
+    else:
+        bg_rgb = _hex_to_rgb(bg_hex, (11, 15, 26))
+        sec_rgb = tuple(max(0, min(255, int(c * 0.65))) for c in bg_rgb)
+        sec_hex = f"#{sec_rgb[0]:02X}{sec_rgb[1]:02X}{sec_rgb[2]:02X}"
+        canvas = _render_gradient_rgba(width, height, bg_hex, sec_hex, 1.0, full_opaque=True)
+        draw = ImageDraw.Draw(canvas)
+        acc_rgb = _hex_to_rgb(accent_hex, (255, 212, 0))
+        txt_rgb = _hex_to_rgb(text_hex, (255, 255, 255))
+
+        pad_x = int(width * 0.08)
+        pad_y = int(height * (0.28 if width <= height else 0.22))
+        box = (pad_x, pad_y, width - pad_x, height - pad_y)
+        draw.rounded_rectangle([(box[0], box[1]), (box[2], box[3])], radius=28, fill=(10, 14, 24, 215), outline=(*acc_rgb, 245), width=4)
+
+        if hook_text:
+            f_size = max(36, int(width * (0.052 if width <= height else 0.036)))
+            f_main = _load_pil_font(font_path, f_size)
+            lines = _wrap_text_to_width(draw, hook_text, f_main, int((box[2] - box[0]) * 0.86))[:6]
+            line_h = int(f_size * 1.28)
+            y_cur = ((box[1] + box[3]) // 2) - (len(lines) * line_h) // 2
+            for ln in lines:
+                bb = draw.textbbox((0, 0), ln, font=f_main)
+                lw = bb[2] - bb[0]
+                x_cur = (width - lw) // 2
+                draw.text((x_cur, y_cur), ln, font=f_main, fill=(*txt_rgb, 255), stroke_width=3, stroke_fill=(0, 0, 0, 220))
+                y_cur += line_h
+        canvas.convert("RGB").save(hook_png, "PNG")
+
+    hook_mp4 = tmp_dir / "content_hook_block.mp4"
+    _run_ffmpeg_with_fallback(
+        cfg.ffmpeg_path,
+        ["-loop", "1", "-t", f"{dur_sec:.3f}", "-i", str(hook_png), "-i", str(audio_file)],
+        [
+            "-filter_complex",
+            f"[0:v]scale={width}:{height},setsar=1,fps=30,format=yuv420p[hv];"
+            f"[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur={dur_sec:.3f},atrim=0:{dur_sec:.3f},asetpts=PTS-STARTPTS[ha]",
+            "-map",
+            "[hv]",
+            "-map",
+            "[ha]",
+            "-r",
+            "30",
+            "-video_track_timescale",
+            "30000",
+            "-t",
+            f"{dur_sec:.3f}",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            str(hook_mp4),
+        ],
+        encoder,
+        cfg.ffmpeg_threads,
+        timeout_sec=180,
+    )
+    clip.content_hook.audio_duration_sec = round(dur_sec, 3)
+    return hook_mp4
+
+
 def render_final_video(
     clip: ClipCandidate,
     profile: PodcasterProfile,
@@ -1480,6 +1765,8 @@ def render_final_video(
     settings: Optional[Settings] = None,
     llm: Optional[OpenRouterClient] = None,
     visual_hook_style_override: Optional[str] = None,
+    render_shot_workers: int = 2,
+    burn_subtitles: Optional[bool] = None,
 ) -> tuple[Path, Path]:
     """Assemble shots, transitions, watermark, full-screen visual hook, CTA, ASS subtitles, and clean audio."""
     cfg = settings or get_settings()
@@ -1489,6 +1776,12 @@ def render_final_video(
         raise RuntimeError(f"Falta audio limpio para {clip.id}")
     if not clip.storyboard or not clip.storyboard.shots:
         raise RuntimeError(f"Falta storyboard para {clip.id}")
+
+    eff_subtitles_on = (
+        bool(burn_subtitles)
+        if burn_subtitles is not None
+        else bool(getattr(profile.subtitles, "enabled", True))
+    )
 
     caps = detect_ffmpeg_capabilities(cfg)
     encoder = caps["selected_encoder"]
@@ -1508,7 +1801,20 @@ def render_final_video(
     with tempfile.TemporaryDirectory(prefix=f"pf_render_{clip.id}_") as tmp_str:
         tmp_dir = Path(tmp_str)
         shots = clip.storyboard.shots
+        body_dur = float(clip.edl.edited_duration if clip.edl else clip.storyboard.duration)
+        try:
+            probed_body = get_audio_duration(Path(clip.clean_wav_path), cfg)
+            if probed_body > 0.1:
+                body_dur = probed_body
+        except Exception:
+            pass
+
         nominal_durs = [max(0.3, round(sh.end - sh.start, 3)) for sh in shots]
+        if nominal_durs:
+            total_nominal = sum(nominal_durs)
+            if body_dur > total_nominal + 0.02:
+                # Guarantee video shots cover the full audio duration (no abrupt ending cutoff)
+                nominal_durs[-1] = round(nominal_durs[-1] + (body_dur - total_nominal) + 0.15, 3)
 
         use_xfade = bool(profile.visual.enable_smooth_transitions and len(shots) > 1)
         t_dur = 0.0
@@ -1519,8 +1825,11 @@ def render_final_video(
                 t_dur = 0.0
 
         def _render_all_shots(add_transition_tail: bool) -> list[Path]:
-            rendered: list[Path] = []
-            for idx, sh in enumerate(shots):
+            total_shots = len(shots)
+            if total_shots == 0:
+                return []
+
+            def _resolve_custom_path(sh: StoryboardShot) -> Optional[Path]:
                 custom_path: Optional[Path] = None
                 if sh.custom_image_id or sh.custom_image_filename:
                     img_obj = all_imgs.get(sh.custom_image_id or "")
@@ -1531,10 +1840,53 @@ def render_final_video(
                             if cand_dir and (cand_dir / sh.custom_image_filename).exists():
                                 custom_path = cand_dir / sh.custom_image_filename
                                 break
+                if custom_path is None and sh.local_media_path:
+                    lm_p = Path(sh.local_media_path)
+                    if lm_p.exists() and lm_p.is_file():
+                        custom_path = lm_p
+                return custom_path
 
+            eff_workers = min(max(1, int(render_shot_workers)), total_shots)
+            per_shot_threads = max(1, int(cfg.ffmpeg_threads) // eff_workers)
+
+            if eff_workers <= 1:
+                rendered: list[Path] = []
+                for idx, sh in enumerate(shots):
+                    dur_ov = (
+                        nominal_durs[idx] + t_dur
+                        if add_transition_tail and idx < total_shots - 1
+                        else nominal_durs[idx]
+                    )
+                    seg_path = tmp_dir / f"seg_{idx:03d}_{'xf' if add_transition_tail else 'cat'}.mp4"
+                    _render_single_shot(
+                        shot=sh,
+                        shot_out=seg_path,
+                        width=width,
+                        height=height,
+                        ffmpeg_path=cfg.ffmpeg_path,
+                        encoder=encoder,
+                        threads=cfg.ffmpeg_threads,
+                        temp_dir=tmp_dir,
+                        font_path=font_path,
+                        highlight_color=profile.subtitles.highlight_color,
+                        custom_image_path=_resolve_custom_path(sh),
+                        dur_override=dur_ov,
+                        shot_idx=idx,
+                    )
+                    rendered.append(seg_path)
+                    if progress_cb:
+                        progress_cb(10.0 + (idx + 1) / total_shots * 55.0, f"Renderizando plano {idx + 1}/{total_shots}")
+                return rendered
+
+            rendered_map: dict[int, Path] = {}
+            done_lock = threading.Lock()
+            done_count = [0]
+
+            def _run_idx(idx: int) -> tuple[int, Path]:
+                sh = shots[idx]
                 dur_ov = (
                     nominal_durs[idx] + t_dur
-                    if add_transition_tail and idx < len(shots) - 1
+                    if add_transition_tail and idx < total_shots - 1
                     else nominal_durs[idx]
                 )
                 seg_path = tmp_dir / f"seg_{idx:03d}_{'xf' if add_transition_tail else 'cat'}.mp4"
@@ -1545,17 +1897,66 @@ def render_final_video(
                     height=height,
                     ffmpeg_path=cfg.ffmpeg_path,
                     encoder=encoder,
-                    threads=cfg.ffmpeg_threads,
+                    threads=per_shot_threads,
                     temp_dir=tmp_dir,
                     font_path=font_path,
                     highlight_color=profile.subtitles.highlight_color,
-                    custom_image_path=custom_path,
+                    custom_image_path=_resolve_custom_path(sh),
                     dur_override=dur_ov,
+                    shot_idx=idx,
                 )
-                rendered.append(seg_path)
-                if progress_cb:
-                    progress_cb(10.0 + (idx + 1) / len(shots) * 55.0, f"Renderizando plano {idx + 1}/{len(shots)}")
-            return rendered
+                return idx, seg_path
+
+            try:
+                with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                    futs = [pool.submit(_run_idx, idx) for idx in range(total_shots)]
+                    for fut in as_completed(futs):
+                        idx_r, seg_path = fut.result()
+                        rendered_map[idx_r] = seg_path
+                        with done_lock:
+                            done_count[0] += 1
+                            cur_done = done_count[0]
+                        if progress_cb:
+                            progress_cb(
+                                10.0 + (cur_done / total_shots) * 55.0,
+                                f"Renderizando plano {cur_done}/{total_shots} ({eff_workers} hilos)",
+                            )
+                return [rendered_map[i] for i in range(total_shots)]
+            except Exception:
+                # Safe sequential fallback if hardware encoder limits concurrent sessions
+                rendered_seq: list[Path] = []
+                for idx, sh in enumerate(shots):
+                    seg_path = tmp_dir / f"seg_{idx:03d}_{'xf' if add_transition_tail else 'cat'}.mp4"
+                    if idx in rendered_map and seg_path.exists() and seg_path.stat().st_size > 1024:
+                        rendered_seq.append(seg_path)
+                        continue
+                    dur_ov = (
+                        nominal_durs[idx] + t_dur
+                        if add_transition_tail and idx < total_shots - 1
+                        else nominal_durs[idx]
+                    )
+                    _render_single_shot(
+                        shot=sh,
+                        shot_out=seg_path,
+                        width=width,
+                        height=height,
+                        ffmpeg_path=cfg.ffmpeg_path,
+                        encoder=encoder,
+                        threads=cfg.ffmpeg_threads,
+                        temp_dir=tmp_dir,
+                        font_path=font_path,
+                        highlight_color=profile.subtitles.highlight_color,
+                        custom_image_path=_resolve_custom_path(sh),
+                        dur_override=dur_ov,
+                        shot_idx=idx,
+                    )
+                    rendered_seq.append(seg_path)
+                    if progress_cb:
+                        progress_cb(
+                            10.0 + (idx + 1) / total_shots * 55.0,
+                            f"Renderizando plano {idx + 1}/{total_shots} (secuencial)",
+                        )
+                return rendered_seq
 
         shot_files = _render_all_shots(add_transition_tail=use_xfade)
         if progress_cb:
@@ -1592,8 +1993,38 @@ def render_final_video(
         except Exception:
             pass
 
-        use_intro_curtain = bool(clip.intro_curtain_enabled and float(clip.intro_curtain_duration_sec or 0.0) > 0.2)
-        use_outro_curtain = bool(clip.outro_curtain_enabled and float(clip.outro_curtain_duration_sec or 0.0) > 0.2)
+        presentation = (
+            getattr(clip, "intro_curtain_presentation", None)
+            or getattr(profile.intro_curtain, "presentation_mode", "tts_curtain")
+            or "tts_curtain"
+        )
+        use_visual_banner = bool(
+            clip.intro_curtain_enabled
+            and presentation == "visual_banner_no_voice"
+            and (clip.intro_curtain_banner_text or clip.intro_curtain_text or "").strip()
+        )
+        is_cc_clip = (
+            getattr(profile, "project_type", "podcast_repurposing") == "content_creation"
+            or clip.clip_type == "full_content"
+        )
+        ch_cfg = getattr(clip, "content_hook", None)
+        use_content_hook = bool(
+            is_cc_clip
+            and ch_cfg is not None
+            and ch_cfg.enabled
+            and ch_cfg.audio_path
+            and Path(ch_cfg.audio_path).exists()
+        )
+        use_intro_curtain = bool(
+            (not is_cc_clip)
+            and clip.intro_curtain_enabled
+            and not use_visual_banner
+            and float(clip.intro_curtain_duration_sec or 0.0) > 0.2
+        )
+        use_outro_curtain = bool(
+            (not is_cc_clip) and clip.outro_curtain_enabled and float(clip.outro_curtain_duration_sec or 0.0) > 0.2
+        )
+        has_pre_block = use_intro_curtain or use_content_hook
 
         inputs: list[str] = ["-i", str(joined_mp4), "-i", str(clip.clean_wav_path)]
         filter_steps: list[str] = []
@@ -1613,7 +2044,7 @@ def render_final_video(
 
         effective_hook_enabled = (
             False
-            if use_intro_curtain
+            if (is_cc_clip or use_intro_curtain or use_visual_banner or not eff_subtitles_on)
             else (
                 clip.visual_hook_enabled
                 if clip.visual_hook_enabled is not None
@@ -1666,10 +2097,45 @@ def render_final_video(
                     )
                     v_cur = "vhook"
 
+        if use_visual_banner:
+            banner_txt = (clip.intro_curtain_banner_text or clip.intro_curtain_text or "").strip()
+            banner_dur = min(
+                max(2.5, float(getattr(profile.intro_curtain, "banner_duration_sec", 4.5) or 4.5)),
+                max(2.5, body_dur - 0.4),
+            )
+            ctx_banner_png = tmp_dir / "context_banner.png"
+            render_context_banner_png(
+                ctx_banner_png,
+                width=width,
+                height=height,
+                text=banner_txt,
+                badge_text=(clip.intro_curtain_badge or profile.intro_curtain.badge_text or "CONTEXTO"),
+                font_path=font_path,
+                accent_hex=profile.intro_curtain.accent_color,
+            )
+            cb_i = next_idx_ref[0]
+            inputs.extend(["-loop", "1", "-t", f"{banner_dur:.3f}", "-i", str(ctx_banner_png)])
+            next_idx_ref[0] += 1
+            fade_out_st = max(0.5, banner_dur - 0.35)
+            filter_steps.append(
+                f"[{cb_i}:v]format=rgba,fade=t=in:st=0:d=0.25:alpha=1,fade=t=out:st={fade_out_st:.3f}:d=0.35:alpha=1[vctxb]"
+            )
+            filter_steps.append(
+                f"[{v_cur}][vctxb]overlay=0:0:enable='between(t,0,{banner_dur:.3f})':eof_action=pass[vctx]"
+            )
+            v_cur = "vctx"
+
+        is_content_creation = (
+            getattr(profile, "project_type", "podcast_repurposing") == "content_creation"
+            or clip.clip_type == "full_content"
+        )
+        raw_cta = (profile.subtitles.cta_text or "").strip()
+        if is_content_creation and any(k in raw_cta.lower() for k in ("podcast", "ivoox", "spotify")):
+            raw_cta = ""
         cta_msg = (
             clip.metadata.cliffhanger_question.strip()
             if clip.clip_type == "short_cliffhanger" and clip.metadata.cliffhanger_question.strip()
-            else profile.subtitles.cta_text.strip()
+            else raw_cta
         )
         if cta_msg and body_dur >= 4.0 and not use_outro_curtain:
             cta_png = tmp_dir / "cta_banner.png"
@@ -1692,7 +2158,7 @@ def render_final_video(
                 )
                 v_cur = "vcta"
 
-        if clip.ass_path and Path(clip.ass_path).exists():
+        if eff_subtitles_on and clip.ass_path and Path(clip.ass_path).exists():
             ass_esc = _escape_ffmpeg_filter_path(Path(clip.ass_path))
             fonts_dir_path = font_path.parent if font_path else cfg.fonts_dir
             fonts_esc = _escape_ffmpeg_filter_path(fonts_dir_path)
@@ -1702,7 +2168,10 @@ def render_final_video(
             filter_steps.append("[0:v]null[vfinal]")
             v_cur = "vfinal"
 
-        if not use_intro_curtain and not use_outro_curtain:
+        if not has_pre_block and not use_outro_curtain:
+            # Clone-pad tail slightly so minor frame rounding NEVER truncates the closing audio
+            filter_steps.append(f"[{v_cur}]tpad=stop_mode=clone:stop_duration=0.45[vpad]")
+            v_cur = "vpad"
             filter_complex = ";".join(filter_steps)
             _run_ffmpeg_with_fallback(
                 cfg.ffmpeg_path,
@@ -1714,11 +2183,12 @@ def render_final_video(
                     f"[{v_cur}]",
                     "-map",
                     "1:a",
+                    "-t",
+                    f"{body_dur:.3f}",
                     "-c:a",
                     "aac",
                     "-b:a",
                     "192k",
-                    "-shortest",
                     "-movflags",
                     "+faststart",
                     str(output_mp4),
@@ -1745,7 +2215,7 @@ def render_final_video(
                 body_end_sec=body_dur,
             )
         else:
-            body_outro_mp4 = (tmp_dir / "body_outro.mp4") if use_intro_curtain else output_mp4
+            body_outro_mp4 = (tmp_dir / "body_outro.mp4") if has_pre_block else output_mp4
             a_bo_lbl = "a_bo"
             v_bo_lbl = "v_bo"
             total_bo_dur = body_dur
@@ -1948,7 +2418,7 @@ def render_final_video(
                 "-ac",
                 "2",
             ]
-            if not use_intro_curtain:
+            if not has_pre_block:
                 bo_out_args.extend(["-movflags", "+faststart"])
             bo_out_args.append(str(body_outro_mp4))
             _run_ffmpeg_with_fallback(
@@ -1960,109 +2430,131 @@ def render_final_video(
                 timeout_sec=480,
                 progress_cb=progress_cb,
                 expected_duration_sec=total_bo_dur,
-                progress_range=(75.0, 86.0 if use_intro_curtain else 93.0),
+                progress_range=(75.0, 86.0 if has_pre_block else 93.0),
                 progress_label="Aplicando subtítulos, cierre y mezcla final",
             )
 
             intro_dur_actual = 0.0
-            if use_intro_curtain:
-                if progress_cb:
-                    progress_cb(86.0, "Renderizando cortinilla de contexto IA y ensamblando...")
-                ic_bg_img = _resolve_custom_bg_image_path(
-                    profile.intro_curtain.bg_image_id, all_imgs, profile.id, store, episode_images_dir
-                )
-                intro_mp4 = _render_intro_curtain_block(
-                    clip=clip,
-                    profile=profile,
-                    joined_mp4=joined_mp4,
-                    tmp_dir=tmp_dir,
-                    width=width,
-                    height=height,
-                    cfg=cfg,
-                    encoder=encoder,
-                    font_path=font_path,
-                    bg_image_path=ic_bg_img,
-                )
-                intro_dur_actual = float(clip.intro_curtain_duration_sec or profile.intro_curtain.min_sec)
-                expected_final_dur = intro_dur_actual + total_bo_dur
-
-                # Try zero-CPU stream-copy concat first (both parts share encoder, 30fps, timescale 30000, 48kHz AAC)
-                concat_ib = tmp_dir / "concat_intro_body.txt"
-                concat_ib.write_text(
-                    f"file '{intro_mp4.resolve().as_posix()}'\nfile '{body_outro_mp4.resolve().as_posix()}'\n",
-                    encoding="utf-8",
-                )
-                copy_ok = False
-                copy_proc = subprocess.run(
-                    [
-                        str(cfg.ffmpeg_path),
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-y",
-                        "-f",
-                        "concat",
-                        "-safe",
-                        "0",
-                        "-i",
-                        str(concat_ib),
-                        "-c",
-                        "copy",
-                        "-movflags",
-                        "+faststart",
-                        str(output_mp4),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    **_low_priority_kwargs(),
-                    check=False,
-                )
-                if copy_proc.returncode == 0 and output_mp4.exists() and output_mp4.stat().st_size > 4096:
-                    try:
-                        probed_cp = get_audio_duration(output_mp4, cfg)
-                        if abs(probed_cp - expected_final_dur) <= 0.45:
-                            copy_ok = True
-                    except Exception:
-                        pass
-
-                if not copy_ok:
-                    concat_fc = (
-                        f"[0:v]fps=30,scale={width}:{height},setsar=1,format=yuv420p[iv];"
-                        f"[1:v]fps=30,scale={width}:{height},setsar=1,format=yuv420p[bv];"
-                        "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[ia];"
-                        "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[ba];"
-                        "[iv][ia][bv][ba]concat=n=2:v=1:a=1[vfinal_all][afinal_all]"
+            if has_pre_block:
+                if use_content_hook:
+                    if progress_cb:
+                        progress_cb(86.0, "Renderizando gancho opcional y ensamblando...")
+                    intro_mp4 = _render_content_hook_block(
+                        clip=clip,
+                        profile=profile,
+                        tmp_dir=tmp_dir,
+                        width=width,
+                        height=height,
+                        cfg=cfg,
+                        encoder=encoder,
+                        font_path=font_path,
                     )
-                    _run_ffmpeg_with_fallback(
-                        cfg.ffmpeg_path,
-                        ["-i", str(intro_mp4), "-i", str(body_outro_mp4)],
+                    if intro_mp4 is None:
+                        shutil.copy2(body_outro_mp4, output_mp4)
+                        intro_dur_actual = 0.0
+                        expected_final_dur = total_bo_dur
+                    else:
+                        intro_dur_actual = float(clip.content_hook.audio_duration_sec or 0.0)
+                        expected_final_dur = intro_dur_actual + total_bo_dur
+                else:
+                    if progress_cb:
+                        progress_cb(86.0, "Renderizando cortinilla de contexto IA y ensamblando...")
+                    ic_bg_img = _resolve_custom_bg_image_path(
+                        profile.intro_curtain.bg_image_id, all_imgs, profile.id, store, episode_images_dir
+                    )
+                    intro_mp4 = _render_intro_curtain_block(
+                        clip=clip,
+                        profile=profile,
+                        joined_mp4=joined_mp4,
+                        tmp_dir=tmp_dir,
+                        width=width,
+                        height=height,
+                        cfg=cfg,
+                        encoder=encoder,
+                        font_path=font_path,
+                        bg_image_path=ic_bg_img,
+                    )
+                    intro_dur_actual = float(clip.intro_curtain_duration_sec or profile.intro_curtain.min_sec)
+                    expected_final_dur = intro_dur_actual + total_bo_dur
+
+                if intro_mp4 is not None:
+                    # Try zero-CPU stream-copy concat first
+                    concat_ib = tmp_dir / "concat_intro_body.txt"
+                    concat_ib.write_text(
+                        f"file '{intro_mp4.resolve().as_posix()}'\nfile '{body_outro_mp4.resolve().as_posix()}'\n",
+                        encoding="utf-8",
+                    )
+                    copy_ok = False
+                    copy_proc = subprocess.run(
                         [
-                            "-filter_complex",
-                            concat_fc,
-                            "-map",
-                            "[vfinal_all]",
-                            "-map",
-                            "[afinal_all]",
-                            "-c:a",
-                            "aac",
-                            "-b:a",
-                            "192k",
-                            "-ar",
-                            "48000",
-                            "-ac",
-                            "2",
+                            str(cfg.ffmpeg_path),
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-y",
+                            "-f",
+                            "concat",
+                            "-safe",
+                            "0",
+                            "-i",
+                            str(concat_ib),
+                            "-c",
+                            "copy",
                             "-movflags",
                             "+faststart",
                             str(output_mp4),
                         ],
-                        encoder,
-                        cfg.ffmpeg_threads,
-                        timeout_sec=480,
-                        progress_cb=progress_cb,
-                        expected_duration_sec=expected_final_dur,
-                        progress_range=(87.0, 93.0),
-                        progress_label="Ensamblando cortinilla y vídeo final",
+                        capture_output=True,
+                        text=True,
+                        **_low_priority_kwargs(),
+                        check=False,
                     )
+                    if copy_proc.returncode == 0 and output_mp4.exists() and output_mp4.stat().st_size > 4096:
+                        try:
+                            probed_cp = get_audio_duration(output_mp4, cfg)
+                            if abs(probed_cp - expected_final_dur) <= 0.45:
+                                copy_ok = True
+                        except Exception:
+                            pass
+
+                    if not copy_ok:
+                        concat_fc = (
+                            f"[0:v]fps=30,scale={width}:{height},setsar=1,format=yuv420p[iv];"
+                            f"[1:v]fps=30,scale={width}:{height},setsar=1,format=yuv420p[bv];"
+                            "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[ia];"
+                            "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[ba];"
+                            "[iv][ia][bv][ba]concat=n=2:v=1:a=1[vfinal_all][afinal_all]"
+                        )
+                        _run_ffmpeg_with_fallback(
+                            cfg.ffmpeg_path,
+                            ["-i", str(intro_mp4), "-i", str(body_outro_mp4)],
+                            [
+                                "-filter_complex",
+                                concat_fc,
+                                "-map",
+                                "[vfinal_all]",
+                                "-map",
+                                "[afinal_all]",
+                                "-c:a",
+                                "aac",
+                                "-b:a",
+                                "192k",
+                                "-ar",
+                                "48000",
+                                "-ac",
+                                "2",
+                                "-movflags",
+                                "+faststart",
+                                str(output_mp4),
+                            ],
+                            encoder,
+                            cfg.ffmpeg_threads,
+                            timeout_sec=480,
+                            progress_cb=progress_cb,
+                            expected_duration_sec=expected_final_dur,
+                            progress_range=(87.0, 93.0),
+                            progress_label="Ensamblando bloque inicial y vídeo final",
+                        )
 
             final_dur = intro_dur_actual + total_bo_dur
             try:
@@ -2090,3 +2582,61 @@ def render_final_video(
         progress_cb(100.0, f"Vídeo completado: {output_mp4.name}")
 
     return output_mp4, thumbnail_jpg
+
+
+def burn_subtitles_onto_video(
+    mp4_path: Path,
+    ass_path: Path,
+    font_path: Optional[Path],
+    settings: Optional[Settings] = None,
+) -> Path:
+    """Burn an .ass subtitle file onto an already rendered MP4 video without re-encoding audio."""
+    cfg = settings or get_settings()
+    if not cfg.ffmpeg_path or not cfg.ffmpeg_path.exists():
+        raise RuntimeError("FFmpeg no encontrado en el sistema.")
+    if not mp4_path.exists() or not ass_path.exists():
+        raise FileNotFoundError("Falta el vídeo MP4 o el archivo de subtítulos .ass.")
+
+    caps = detect_ffmpeg_capabilities(cfg)
+    encoder = caps["selected_encoder"]
+    ass_esc = _escape_ffmpeg_filter_path(ass_path)
+    fonts_dir_path = font_path.parent if font_path else cfg.fonts_dir
+    fonts_esc = _escape_ffmpeg_filter_path(fonts_dir_path)
+
+    dur = 0.0
+    try:
+        dur = get_audio_duration(mp4_path, cfg)
+    except Exception:
+        pass
+
+    tmp_out = mp4_path.with_name(f"._subbing_{mp4_path.stem}_{int(time.time())}.mp4")
+    try:
+        _run_ffmpeg_with_fallback(
+            cfg.ffmpeg_path,
+            ["-i", str(mp4_path)],
+            [
+                "-vf",
+                f"ass=filename='{ass_esc}':fontsdir='{fonts_esc}'",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-c:a",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(tmp_out),
+            ],
+            encoder,
+            cfg.ffmpeg_threads,
+            timeout_sec=480,
+            expected_duration_sec=dur,
+        )
+        os.replace(str(tmp_out), str(mp4_path))
+        return mp4_path
+    finally:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except Exception:
+                pass

@@ -187,6 +187,11 @@ export function JobsMonitorPage({
                 <span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${badge.cls}`}>
                   {badge.label}
                 </span>
+                {activeJob.performance_mode && (
+                  <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold uppercase text-slate-700">
+                    {activeJob.performance_mode}
+                  </span>
+                )}
               </div>
               <p className="mt-0.5 text-xs text-slate-500">
                 ID: {activeJob.job_id} • Duración origen: {formatDuration(activeJob.audio_duration_sec)}

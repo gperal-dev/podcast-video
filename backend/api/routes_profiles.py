@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from backend.config import get_settings
 from backend.core.image_gen import ai_previews_dir, generate_preview_image
+from backend.core.image_utils import IMAGE_FILE_EXTENSIONS, normalize_uploaded_image
 from backend.core.profile_store import ProfileStore, slugify
 from backend.core.tts_engine import (
     generate_voice_preview,
@@ -77,9 +80,77 @@ class OutroTTSPreviewRequest(BaseModel):
     openrouter_audio_model: Optional[str] = None
 
 
+def _deleted_root() -> Path:
+    root = get_settings().profiles_dir / "_deleted"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
 @router.get("/profiles", response_model=list[PodcasterProfile])
 def list_profiles() -> list[PodcasterProfile]:
     return _store().list_profiles()
+
+
+@router.get("/profiles/deleted")
+def list_deleted_profiles() -> list[dict[str, Any]]:
+    droot = _deleted_root()
+    items: list[dict[str, Any]] = []
+    for sub in sorted(droot.iterdir(), reverse=True):
+        if not sub.is_dir():
+            continue
+        meta_file = sub / "deleted_meta.json"
+        if not meta_file.exists():
+            continue
+        try:
+            items.append(json.loads(meta_file.read_text(encoding="utf-8")))
+        except Exception:
+            continue
+    items.sort(key=lambda x: str(x.get("deleted_at") or ""), reverse=True)
+    return items
+
+
+@router.post("/profiles/deleted/{archive_id}/restore", response_model=PodcasterProfile)
+def restore_deleted_profile(archive_id: str) -> PodcasterProfile:
+    droot = _deleted_root().resolve()
+    arch_dir = (droot / archive_id).resolve()
+    if not arch_dir.is_relative_to(droot) or not arch_dir.exists():
+        raise HTTPException(status_code=404, detail="Proyecto archivado no encontrado.")
+    meta_file = arch_dir / "deleted_meta.json"
+    if not meta_file.exists():
+        raise HTTPException(status_code=404, detail="Metadatos del proyecto archivado no encontrados.")
+
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    store = _store()
+    base_name = str(meta.get("name") or "Proyecto restaurado").strip()
+    podcast_name = str(meta.get("podcast_name") or base_name).strip()
+    orig_id = str(meta.get("original_profile_id") or "").strip()
+
+    # Create a fresh base profile linked to the preserved folders
+    new_id = orig_id if (orig_id and not store.profile_dir(orig_id).exists()) else slugify(base_name)
+    if store.profile_dir(new_id).exists():
+        new_id = f"{new_id}_{uuid.uuid4().hex[:4]}"
+
+    restored = PodcasterProfile(
+        id=new_id,
+        name=base_name,
+        podcast_name=podcast_name,
+        watch_folder=meta.get("watch_folder") or meta.get("input_folder") or None,
+        watch_processed_folder=meta.get("watch_processed_folder") or None,
+        watch_enabled=False,
+    )
+    saved = store.create_profile(restored)
+    shutil.rmtree(arch_dir, ignore_errors=True)
+    return saved
+
+
+@router.delete("/profiles/deleted/{archive_id}")
+def purge_deleted_profile(archive_id: str) -> dict[str, str]:
+    droot = _deleted_root().resolve()
+    arch_dir = (droot / archive_id).resolve()
+    if not arch_dir.is_relative_to(droot) or not arch_dir.exists():
+        raise HTTPException(status_code=404, detail="Proyecto archivado no encontrado.")
+    shutil.rmtree(arch_dir, ignore_errors=True)
+    return {"status": "purged", "archive_id": archive_id}
 
 
 @router.post("/profiles", response_model=PodcasterProfile)
@@ -115,15 +186,64 @@ def duplicate_profile(profile_id: str, body: Optional[DuplicateRequest] = None) 
 
 
 @router.delete("/profiles/{profile_id}")
-def delete_profile(profile_id: str) -> dict[str, str]:
+def delete_profile(request: Request, profile_id: str) -> dict[str, Any]:
     store = _store()
     if len(store.list_profiles()) <= 1:
         raise HTTPException(status_code=400, detail="Debe existir al menos un perfil activo.")
     try:
-        store.delete_profile(profile_id)
-        return {"status": "deleted", "profile_id": profile_id}
+        profile = store.get_profile(profile_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # Stop project watcher if active
+    watcher = getattr(request.app.state, "watcher", None)
+    if watcher is not None:
+        try:
+            watcher.stop_project(profile_id)
+        except Exception:
+            pass
+
+    cfg = get_settings()
+    jm = getattr(request.app.state, "job_manager", None)
+    prof_jobs = [j for j in jm.list_jobs() if j.profile_id == profile_id] if jm is not None else []
+    output_folders: list[str] = []
+    for j in prof_jobs:
+        if j.output_dir and Path(j.output_dir).exists():
+            if j.output_dir not in output_folders:
+                output_folders.append(j.output_dir)
+
+    default_input_dir = (cfg.input_dir / profile_id).resolve()
+    has_default_input = default_input_dir.exists() and any(default_input_dir.iterdir())
+    watch_dir_path = Path(profile.watch_folder).expanduser() if profile.watch_folder else None
+    if watch_dir_path and not watch_dir_path.is_absolute():
+        watch_dir_path = (cfg.base_dir / watch_dir_path).resolve()
+    has_watch_files = bool(watch_dir_path and watch_dir_path.exists() and any(watch_dir_path.iterdir()))
+
+    has_assets = bool(profile.custom_images or profile.cover_image or profile.audio.bg_music_filename)
+    has_content = bool(prof_jobs or output_folders or has_default_input or has_watch_files or has_assets)
+
+    if not has_content:
+        store.delete_profile(profile_id)
+        return {"status": "deleted", "archived": False, "profile_id": profile_id}
+
+    archive_id = f"{profile_id}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+    arch_dir = _deleted_root() / archive_id
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "archive_id": archive_id,
+        "original_profile_id": profile_id,
+        "name": profile.name,
+        "podcast_name": profile.podcast_name,
+        "deleted_at": datetime.now(timezone.utc).isoformat(),
+        "watch_folder": profile.watch_folder,
+        "watch_processed_folder": profile.watch_processed_folder,
+        "input_folder": str(default_input_dir) if default_input_dir.exists() else None,
+        "output_folders": output_folders,
+        "jobs_count": len(prof_jobs),
+    }
+    (arch_dir / "deleted_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    store.delete_profile(profile_id)
+    return {"status": "archived", "archived": True, "profile_id": profile_id, "archive_id": archive_id}
 
 
 @router.post("/profiles/{profile_id}/images", response_model=PodcasterProfile)
@@ -142,13 +262,21 @@ def upload_profile_image(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     ext = Path(file.filename or "imagen.png").suffix.lower()
-    if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
-        raise HTTPException(status_code=400, detail="Formato de imagen no soportado (usa PNG, JPG o WEBP).")
+    if ext not in IMAGE_FILE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Formato de imagen no soportado.")
 
-    safe_name = f"{slugify(Path(file.filename or 'img').stem)}_{uuid.uuid4().hex[:6]}{ext}"
-    dest = store.images_dir(profile_id) / safe_name
-    with dest.open("wb") as out:
-        shutil.copyfileobj(file.file, out)
+    raw_bytes = file.file.read()
+    try:
+        dest = normalize_uploaded_image(
+            raw_bytes,
+            file.filename or "imagen.png",
+            store.images_dir(profile_id),
+            f"{slugify(Path(file.filename or 'img').stem)}_{uuid.uuid4().hex[:6]}",
+            ffmpeg_path=get_settings().ffmpeg_path,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    safe_name = dest.name
 
     img = CustomImage(
         id=f"img_{uuid.uuid4().hex[:8]}",
@@ -213,6 +341,59 @@ def delete_profile_image(profile_id: str, image_id: str) -> PodcasterProfile:
     if fpath.exists():
         fpath.unlink()
     profile.custom_images = kept
+    return store.save_profile(profile)
+
+
+@router.post("/profiles/{profile_id}/cover", response_model=PodcasterProfile)
+def upload_profile_cover(profile_id: str, file: UploadFile = File(...)) -> PodcasterProfile:
+    store = _store()
+    try:
+        profile = store.get_profile(profile_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    ext = Path(file.filename or "cover.png").suffix.lower()
+    if ext not in IMAGE_FILE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Formato de imagen no soportado.")
+
+    raw_bytes = file.file.read()
+    try:
+        dest = normalize_uploaded_image(
+            raw_bytes,
+            file.filename or "cover.png",
+            store.images_dir(profile_id),
+            f"cover_{uuid.uuid4().hex[:8]}",
+            ffmpeg_path=get_settings().ffmpeg_path,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    safe_name = dest.name
+    if profile.cover_image:
+        old = store.images_dir(profile_id) / profile.cover_image
+        if old.exists():
+            try:
+                old.unlink()
+            except Exception:
+                pass
+    profile.cover_image = safe_name
+    return store.save_profile(profile)
+
+
+@router.delete("/profiles/{profile_id}/cover", response_model=PodcasterProfile)
+def delete_profile_cover(profile_id: str) -> PodcasterProfile:
+    store = _store()
+    try:
+        profile = store.get_profile(profile_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if profile.cover_image:
+        old = store.images_dir(profile_id) / profile.cover_image
+        if old.exists():
+            try:
+                old.unlink()
+            except Exception:
+                pass
+        profile.cover_image = None
     return store.save_profile(profile)
 
 

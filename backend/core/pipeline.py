@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -31,8 +33,10 @@ from backend.core.diarizer import (
     assign_speaker_colors,
     diarize_clip_words,
     diarize_draft_sentences,
+    evaluate_speaker_stability,
 )
 from backend.core.editorial_engine import (
+    EditorialBrief,
     _PROMO_AD_PATTERNS,
     _is_clean_sentence_end,
     _is_dead_opening,
@@ -43,11 +47,15 @@ from backend.core.editorial_engine import (
     generate_final_clip_metadata,
     generate_intro_curtain_script,
     make_slug,
+    prepare_content_creation_context,
     propose_clip_from_block,
     refine_clip_glossary_from_pass2,
+    resolve_editorial_brief,
     run_editorial_selection,
+    verify_clip_factual_alignment,
 )
 from backend.core.openrouter_client import CostTracker, OpenRouterClient
+from backend.core.fs_utils import atomic_write_text, read_text_with_retry
 from backend.core.profile_store import ProfileStore
 from backend.core.stock_fetcher import StockFetcher, write_clip_license_manifest
 from backend.core.subtitle_engine import (
@@ -62,34 +70,97 @@ from backend.core.transcriber import (
     transcribe_draft,
     transcribe_spans_precision,
     unload_whisper_models,
+    words_from_draft_sentences,
 )
 from backend.core.tts_engine import (
     get_or_create_profile_outro_tts,
     synthesize_speech,
 )
 from backend.core.video_renderer import compute_visual_hook_segment, render_final_video
-from backend.core.visual_director import generate_storyboard
+from backend.core.visual_director import (
+    _extract_spoken_context_for_shot,
+    build_manual_storyboard,
+    build_my_folder_storyboard,
+    generate_storyboard,
+)
 from backend.models.job import (
     ClipCandidate,
+    ClipMetadata,
+    ContentHookConfig,
     EditableSubtitleLine,
     ExecutionMode,
     JobState,
+    NarrativeSpan,
+    PerformanceMode,
     PhaseName,
     PhaseProgress,
     SentenceSegment,
     WordTimestamp,
 )
-from backend.models.profile import CustomImage, DEFAULT_MEDIA_PROVIDERS, MediaProviderId, PodcasterProfile
+from backend.models.profile import (
+    AspectRatio,
+    ContentAspectMode,
+    CustomImage,
+    DEFAULT_MEDIA_PROVIDERS,
+    ImageSourceMode,
+    MediaProviderId,
+    PodcasterProfile,
+    ProjectType,
+    RenderPolicy,
+)
 
 
-def _initial_phases() -> list[PhaseProgress]:
+def _initial_phases(project_type: ProjectType = "podcast_repurposing") -> list[PhaseProgress]:
+    p2_label = "2. Análisis de guion y Biblia Visual" if project_type == "content_creation" else "2. Análisis editorial IA"
     return [
         PhaseProgress(phase="transcription", label="1. Transcripción local"),
-        PhaseProgress(phase="editorial", label="2. Análisis editorial IA"),
+        PhaseProgress(phase="editorial", label=p2_label),
         PhaseProgress(phase="audio_edit", label="3. Corte de silencios y censura"),
         PhaseProgress(phase="visual_direction", label="4. Dirección visual y stock"),
         PhaseProgress(phase="rendering", label="5. Renderizado de vídeos"),
     ]
+
+
+def _resolve_content_aspect_ratio(
+    aspect_mode: Optional[ContentAspectMode],
+    duration_sec: float,
+) -> AspectRatio:
+    if aspect_mode in ("9:16", "16:9", "1:1"):
+        return aspect_mode  # type: ignore[return-value]
+    return "9:16" if float(duration_sec or 0.0) < 90.0 else "16:9"
+
+
+def resolve_parallelism_budget(mode: PerformanceMode) -> dict[str, int]:
+    """Resolve concurrency and CPU thread budgets per performance preset without saturating the host."""
+    total_cores = max(2, os.cpu_count() or 8)
+    m = str(mode or "balanced").strip().lower()
+    if m == "eco":
+        return {
+            "whisper_threads": max(2, total_cores // 3),
+            "llm_workers": 2,
+            "phase3_post_workers": 1,
+            "stock_workers": 2,
+            "render_clip_workers": 1,
+            "render_shot_workers": 1,
+        }
+    if m == "turbo":
+        return {
+            "whisper_threads": max(4, min(total_cores - 1, int(total_cores * 0.75))),
+            "llm_workers": 8,
+            "phase3_post_workers": 4,
+            "stock_workers": 6,
+            "render_clip_workers": 3,
+            "render_shot_workers": 2,
+        }
+    # Default: "balanced"
+    return {
+        "whisper_threads": max(4, total_cores // 2),
+        "llm_workers": 5,
+        "phase3_post_workers": 2,
+        "stock_workers": 4,
+        "render_clip_workers": 2,
+        "render_shot_workers": 2,
+    }
 
 
 def _resolve_curtain_enabled(
@@ -111,19 +182,55 @@ def _resolve_curtain_enabled(
     return True
 
 
+def _resolve_intro_curtain_policy_and_presentation(
+    job_mode_override: Optional[str],
+    job_pres_override: Optional[str],
+    job_bool_override: Optional[bool],
+    cfg_obj: Any,
+    clip_type: str,
+) -> tuple[str, str]:
+    """Resolve decoupled curtain policy ('off'|'auto_if_needed'|'always') and presentation mode."""
+    pres = (
+        job_pres_override
+        if job_pres_override in ("tts_curtain", "visual_banner_no_voice", "visual_card_silent")
+        else str(getattr(cfg_obj, "presentation_mode", "tts_curtain") or "tts_curtain")
+    )
+    if pres not in ("tts_curtain", "visual_banner_no_voice", "visual_card_silent"):
+        pres = "tts_curtain"
+
+    if job_mode_override in ("off", "auto_if_needed", "always"):
+        return job_mode_override, pres
+    if job_bool_override is False:
+        return "off", pres
+    if job_bool_override is True:
+        cfg_mode = str(getattr(cfg_obj, "mode", "auto_if_needed") or "auto_if_needed").lower()
+        return ("always" if cfg_mode == "always" else "auto_if_needed"), pres
+    if not _resolve_curtain_enabled(None, cfg_obj, clip_type):
+        return "off", pres
+    cfg_mode = str(getattr(cfg_obj, "mode", "auto_if_needed") or "auto_if_needed").strip().lower()
+    if cfg_mode not in ("off", "auto_if_needed", "always"):
+        cfg_mode = "auto_if_needed"
+    return cfg_mode, pres
+
+
 def _resolve_clip_intro_curtain_enabled(
     override_val: Optional[bool],
     cfg_obj: Any,
     clip: ClipCandidate,
     mapped_words: Optional[list[WordTimestamp]] = None,
     visual_bible: Optional[dict[str, Any]] = None,
+    mode_override: Optional[str] = None,
 ) -> tuple[bool, str]:
-    """Resolve whether AI intro curtain applies based on overrides, profile mode, and opening clarity."""
-    if override_val is not None:
-        return bool(override_val), "anulación manual"
-    if not _resolve_curtain_enabled(None, cfg_obj, clip.clip_type):
-        return False, "desactivada en perfil"
-    mode = str(getattr(cfg_obj, "mode", "auto_if_needed") or "auto_if_needed").strip().lower()
+    """Resolve whether intro curtain applies based on overrides, decoupled policy mode, and opening clarity."""
+    mode, _ = _resolve_intro_curtain_policy_and_presentation(
+        mode_override,
+        None,
+        override_val,
+        cfg_obj,
+        clip.clip_type,
+    )
+    if mode == "off":
+        return False, "desactivada en episodio o perfil"
     if mode == "always":
         return True, "modo siempre activo"
     if clip.intro_curtain_enabled is True:
@@ -132,7 +239,7 @@ def _resolve_clip_intro_curtain_enabled(
         return False, "aprobada con voz propia del podcast"
     pkg = clip.standalone_packaging or {}
     if bool(pkg.get("needs_ai_intro_curtain", False)):
-        return True, "arranque necesita contexto IA"
+        return True, "arranque necesita contexto"
     if mapped_words and _opening_needs_context_bridge(mapped_words, visual_bible):
         return True, "pronombres huérfanos en primeros 4-6s"
     return False, "el podcast ya sitúa el contexto en los primeros 4-6s"
@@ -225,10 +332,43 @@ class JobManager:
         self._save_lock = threading.RLock()
         self._last_activity: dict[str, float] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
+        self._pause_flags: dict[str, threading.Event] = {}
         self._active_threads: dict[str, threading.Thread] = {}
         self._active_run_ids: dict[str, str] = {}
+        self._max_concurrent_jobs: int = max(1, int(getattr(self.settings, "max_concurrent_jobs", 2)))
+        self._pending_queue: list[str] = []
+        self._queued_log_cbs: dict[str, Optional[Callable[[str], None]]] = {}
+        self._running_meta: dict[str, dict[str, Any]] = {}
+        self._job_status_cache: dict[str, str] = {}
         self._subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = {}
         self._telemetry_sinks: dict[str, Callable[[dict[str, Any]], None]] = {}
+
+    def set_max_concurrent_jobs(self, n: int) -> None:
+        self._max_concurrent_jobs = max(1, min(6, int(n)))
+        self._dispatch_next_queued()
+
+    def get_runtime_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            running_jobs = [dict(v) for v in self._running_meta.values()]
+            queued_ids = list(self._pending_queue)
+            awaiting_count = sum(
+                1 for st in self._job_status_cache.values()
+                if st in ("awaiting_review", "awaiting_topic_selection")
+            )
+            queued_count = max(
+                len(queued_ids),
+                sum(1 for st in self._job_status_cache.values() if st == "queued"),
+            )
+            return {
+                "running_jobs": running_jobs,
+                "queued_job_ids": queued_ids,
+                "max_concurrent_jobs": self._max_concurrent_jobs,
+                "counts": {
+                    "running": len(running_jobs),
+                    "queued": queued_count,
+                    "awaiting": awaiting_count,
+                },
+            }
 
     def job_dir(self, job_id: str) -> Path:
         path = self.settings.processing_dir / job_id
@@ -279,17 +419,30 @@ class JobManager:
             job.updated_at = now_iso
             job.heartbeat_at = now_iso
             target = self.job_json_path(job.job_id)
-            tmp = target.with_suffix(".json.tmp")
-            tmp.write_text(job.model_dump_json(indent=2), encoding="utf-8")
-            tmp.replace(target)
+            atomic_write_text(target, job.model_dump_json(indent=2), encoding="utf-8")
             payload = self._sse_state_payload(job)
+        with self._lock:
+            self._job_status_cache[job.job_id] = job.status
+            if job.status == "running":
+                self._running_meta[job.job_id] = {
+                    "job_id": job.job_id,
+                    "profile_id": job.profile_id,
+                    "episode_name": job.episode_name,
+                    "current_phase": job.current_phase,
+                    "performance_mode": job.performance_mode,
+                    "overall_progress_pct": job.overall_progress_pct,
+                }
+            else:
+                self._running_meta.pop(job.job_id, None)
         self._notify_subscribers(job.job_id, payload)
 
     def load_job(self, job_id: str) -> JobState:
         p = self.settings.processing_dir / job_id / "job.json"
-        if not p.exists():
-            raise FileNotFoundError(f"Trabajo no encontrado: {job_id}")
-        return JobState.model_validate_json(p.read_text(encoding="utf-8"))
+        with self._save_lock:
+            if not p.exists():
+                raise FileNotFoundError(f"Trabajo no encontrado: {job_id}")
+            raw = read_text_with_retry(p, encoding="utf-8")
+        return JobState.model_validate_json(raw)
 
     def list_jobs(self) -> list[JobState]:
         jobs: list[JobState] = []
@@ -301,10 +454,13 @@ class JobManager:
             jf = d / "job.json"
             if jf.exists():
                 try:
-                    jobs.append(JobState.model_validate_json(jf.read_text(encoding="utf-8")))
+                    jobs.append(JobState.model_validate_json(read_text_with_retry(jf, encoding="utf-8")))
                 except Exception:
                     continue
         jobs.sort(key=lambda j: j.created_at, reverse=True)
+        with self._lock:
+            for j in jobs:
+                self._job_status_cache[j.job_id] = j.status
         return jobs
 
     def subscribe(self, job_id: str, loop: asyncio.AbstractEventLoop) -> asyncio.Queue[dict[str, Any]]:
@@ -350,6 +506,7 @@ class JobManager:
         long_count: Optional[int] = None,
         auto_mode: bool = True,
         execution_mode: Optional[ExecutionMode] = None,
+        performance_mode: PerformanceMode = "balanced",
         pause_before_render: bool = False,
         episode_images: Optional[list[CustomImage]] = None,
         visual_hook_enabled: Optional[bool] = None,
@@ -359,33 +516,105 @@ class JobManager:
         outro_curtain_enabled: Optional[bool] = None,
         output_dir_override: Optional[str] = None,
         save_analytics_report: bool = False,
+        user_focus_prompt: str = "",
+        content_focus_preset: Optional[str] = None,
+        focus_strictness: Optional[str] = None,
+        intro_curtain_mode: Optional[str] = None,
+        intro_curtain_presentation: Optional[str] = None,
+        project_type: Optional[ProjectType] = None,
+        image_source_mode: Optional[ImageSourceMode] = None,
+        photos_folder_path: Optional[str] = None,
+        render_policy: Optional[RenderPolicy] = None,
+        content_aspect_mode: Optional[ContentAspectMode] = None,
+        subtitles_enabled: Optional[bool] = None,
     ) -> JobState:
         profile = self.store.get_profile(profile_id)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         job_id = f"job_{ts}_{uuid.uuid4().hex[:6]}"
         ep_title = episode_name or source_audio_path.stem
-        resolved_mode: ExecutionMode = execution_mode or ("auto" if auto_mode else "review_before_render")
-        eff_pause_render = bool(pause_before_render) or (resolved_mode == "review_before_render")
-        eff_auto_mode = (resolved_mode == "auto") or (resolved_mode == "semi_auto" and not eff_pause_render)
+
+        eff_project_type: ProjectType = (
+            project_type if project_type in ("podcast_repurposing", "content_creation") else profile.project_type
+        )
+        eff_image_source: ImageSourceMode = (
+            image_source_mode if image_source_mode in ("stock_auto", "my_folder", "manual") else profile.image_source_mode
+        )
+        eff_photos_folder = (
+            photos_folder_path.strip() if isinstance(photos_folder_path, str) and photos_folder_path.strip() else profile.photos_folder_path
+        )
+        eff_render_policy: RenderPolicy = (
+            render_policy if render_policy in ("autopilot", "pause_for_review") else profile.render_policy
+        )
+        if eff_image_source == "manual":
+            eff_render_policy = "pause_for_review"
+        eff_aspect_mode: ContentAspectMode = (
+            content_aspect_mode
+            if content_aspect_mode in ("auto_by_duration", "9:16", "16:9", "1:1")
+            else profile.content_aspect_mode
+        )
+
+        resolved_mode: ExecutionMode = execution_mode or (
+            "review_before_render" if eff_render_policy == "pause_for_review" else ("auto" if auto_mode else "review_before_render")
+        )
+        if eff_project_type == "content_creation" and resolved_mode == "semi_auto":
+            resolved_mode = "review_before_render" if eff_render_policy == "pause_for_review" else "auto"
+
+        eff_pause_render = bool(pause_before_render) or (resolved_mode == "review_before_render") or (eff_render_policy == "pause_for_review")
+        eff_auto_mode = (not eff_pause_render) and (resolved_mode in ("auto", "semi_auto"))
+
+        valid_presets = {
+            "auto_default",
+            "humor_jokes",
+            "specific_topic",
+            "autobiography_stories",
+            "educational_insights",
+            "debate_opinions",
+            "custom",
+        }
+        clean_preset = content_focus_preset if content_focus_preset in valid_presets else None
+        clean_strict = focus_strictness if focus_strictness in ("prefer", "strict") else None
+        clean_ic_mode = (
+            "off"
+            if eff_project_type == "content_creation"
+            else (intro_curtain_mode if intro_curtain_mode in ("off", "auto_if_needed", "always") else None)
+        )
+        clean_ic_pres = (
+            intro_curtain_presentation
+            if intro_curtain_presentation in ("tts_curtain", "visual_banner_no_voice", "visual_card_silent")
+            else None
+        )
+        eff_ic_enabled = False if eff_project_type == "content_creation" else intro_curtain_enabled
+        if eff_ic_enabled is None and clean_ic_mode == "off":
+            eff_ic_enabled = False
+        elif eff_ic_enabled is None and clean_ic_mode == "always":
+            eff_ic_enabled = True
+        eff_oc_enabled = False if eff_project_type == "content_creation" else outro_curtain_enabled
 
         job = JobState(
             job_id=job_id,
             profile_id=profile.id,
+            project_type=eff_project_type,
+            image_source_mode=eff_image_source,
+            photos_folder_path=eff_photos_folder,
+            render_policy=eff_render_policy,
+            content_aspect_mode=eff_aspect_mode,
+            subtitles_enabled=subtitles_enabled,
             episode_name=ep_title,
             source_audio_path=str(source_audio_path.resolve()),
             auto_mode=eff_auto_mode,
             execution_mode=resolved_mode,
+            performance_mode=performance_mode,
             pause_before_render=eff_pause_render,
-            requested_shorts_cliffhanger=(
+            requested_shorts_cliffhanger=0 if eff_project_type == "content_creation" else (
                 profile.quotas.shorts_cliffhanger_count if shorts_cliffhanger is None else shorts_cliffhanger
             ),
-            requested_shorts_conclusive=(
+            requested_shorts_conclusive=0 if eff_project_type == "content_creation" else (
                 profile.quotas.shorts_conclusive_count if shorts_conclusive is None else shorts_conclusive
             ),
-            requested_medium=(
+            requested_medium=0 if eff_project_type == "content_creation" else (
                 profile.quotas.medium_videos_count if medium_count is None else medium_count
             ),
-            requested_long=(
+            requested_long=0 if eff_project_type == "content_creation" else (
                 profile.quotas.long_videos_count if long_count is None else long_count
             ),
             episode_images=episode_images or [],
@@ -396,20 +625,81 @@ class JobManager:
             ),
             visual_hook_enabled=visual_hook_enabled,
             visual_hook_style=visual_hook_style,
-            intro_curtain_enabled=intro_curtain_enabled,
-            outro_curtain_enabled=outro_curtain_enabled,
+            intro_curtain_enabled=eff_ic_enabled,
+            outro_curtain_enabled=eff_oc_enabled,
             output_dir_override=output_dir_override,
             save_analytics_report=save_analytics_report,
-            phases=_initial_phases(),
+            user_focus_prompt=(user_focus_prompt or "").strip(),
+            content_focus_preset=clean_preset,  # type: ignore[arg-type]
+            focus_strictness=clean_strict,  # type: ignore[arg-type]
+            intro_curtain_mode=clean_ic_mode,  # type: ignore[arg-type]
+            intro_curtain_presentation=clean_ic_pres,  # type: ignore[arg-type]
+            phases=_initial_phases(eff_project_type),
         )
         self._save_job(job)
         return job
+
+    def _launch_job_thread_locked(
+        self,
+        job_id: str,
+        log_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        cancel_ev = threading.Event()
+        run_id = uuid.uuid4().hex
+        self._cancel_flags[job_id] = cancel_ev
+        self._active_run_ids[job_id] = run_id
+
+        t = threading.Thread(
+            target=self._run_job_thread,
+            args=(job_id, cancel_ev, log_cb, run_id),
+            daemon=True,
+            name=f"pipeline-{job_id}",
+        )
+        self._active_threads[job_id] = t
+        t.start()
+
+    def _dispatch_next_queued(self) -> None:
+        while True:
+            next_id: Optional[str] = None
+            next_cb: Optional[Callable[[str], None]] = None
+            with self._lock:
+                live_count = sum(1 for th in self._active_threads.values() if th.is_alive())
+                if live_count >= self._max_concurrent_jobs or not self._pending_queue:
+                    return
+                next_id = self._pending_queue.pop(0)
+                next_cb = self._queued_log_cbs.pop(next_id, None)
+            if not next_id:
+                return
+            try:
+                j = self.load_job(next_id)
+                if j.status == "cancelled":
+                    continue
+            except FileNotFoundError:
+                continue
+            with self._lock:
+                existing = self._active_threads.get(next_id)
+                if existing and existing.is_alive():
+                    continue
+                self._launch_job_thread_locked(next_id, next_cb)
 
     def start_job_async(
         self,
         job_id: str,
         log_cb: Optional[Callable[[str], None]] = None,
     ) -> None:
+        if self.compute_budget_status().get("budget_exceeded"):
+            try:
+                j = self.load_job(job_id)
+                j.status = "paused"
+                self._append_log(j, "Presupuesto superado: trabajo pausado automáticamente.", level="warning")
+                self._save_job(j)
+            except FileNotFoundError:
+                pass
+            return
+
+        with self._lock:
+            self._pause_flags.pop(job_id, None)
+
         existing_to_join: Optional[threading.Thread] = None
         with self._lock:
             existing = self._active_threads.get(job_id)
@@ -422,25 +712,30 @@ class JobManager:
         if existing_to_join is not None:
             existing_to_join.join(timeout=3.0)
 
+        queued_now = False
         with self._lock:
             existing = self._active_threads.get(job_id)
             if existing and existing.is_alive():
                 old_ev = self._cancel_flags.get(job_id)
                 if old_ev is None or not old_ev.is_set():
                     return
-            cancel_ev = threading.Event()
-            run_id = uuid.uuid4().hex
-            self._cancel_flags[job_id] = cancel_ev
-            self._active_run_ids[job_id] = run_id
+            live_count = sum(1 for th in self._active_threads.values() if th.is_alive())
+            if live_count < self._max_concurrent_jobs:
+                self._launch_job_thread_locked(job_id, log_cb)
+            else:
+                if job_id not in self._pending_queue:
+                    self._pending_queue.append(job_id)
+                self._queued_log_cbs[job_id] = log_cb
+                queued_now = True
 
-            t = threading.Thread(
-                target=self._run_job_thread,
-                args=(job_id, cancel_ev, log_cb, run_id),
-                daemon=True,
-                name=f"pipeline-{job_id}",
-            )
-            self._active_threads[job_id] = t
-            t.start()
+        if queued_now:
+            try:
+                j = self.load_job(job_id)
+                if j.status != "queued":
+                    j.status = "queued"
+                    self._save_job(j)
+            except FileNotFoundError:
+                pass
 
     def run_job_sync(
         self,
@@ -486,15 +781,135 @@ class JobManager:
 
     def cancel_job(self, job_id: str) -> JobState:
         with self._lock:
+            if job_id in self._pending_queue:
+                self._pending_queue = [x for x in self._pending_queue if x != job_id]
+                self._queued_log_cbs.pop(job_id, None)
+            self._pause_flags.pop(job_id, None)
             ev = self._cancel_flags.get(job_id)
             if ev:
                 ev.set()
         job = self.load_job(job_id)
-        if job.status in ("queued", "running", "awaiting_review", "awaiting_topic_selection"):
+        if job.status in ("queued", "running", "paused", "awaiting_review", "awaiting_topic_selection"):
             job.status = "cancelled"
             self._append_log(job, "Trabajo cancelado por el usuario.", level="warning")
             self._save_job(job)
         return job
+
+    def _is_phase_risky_to_pause(self, job: JobState) -> bool:
+        if job.status != "running":
+            return False
+        cur_phase = next((ph for ph in job.phases if ph.phase == job.current_phase), None)
+        if cur_phase is None or cur_phase.status != "running":
+            return False
+        return job.current_phase in ("transcription", "audio_edit", "rendering")
+
+    def pause_job(self, job_id: str, force: bool = False) -> dict[str, Any]:
+        job = self.load_job(job_id)
+        if job.status not in ("queued", "running"):
+            return {"paused": job.status == "paused", "requires_force": False, "job": job.model_dump(mode="json")}
+
+        if not force and self._is_phase_risky_to_pause(job):
+            return {
+                "paused": False,
+                "requires_force": True,
+                "phase": job.current_phase,
+                "message": (
+                    f"No se puede pausar actualmente en la fase '{job.current_phase}' sin peligro de perder "
+                    "el progreso de la operación en curso."
+                ),
+            }
+
+        with self._lock:
+            if job_id in self._pending_queue:
+                self._pending_queue = [x for x in self._pending_queue if x != job_id]
+                self._queued_log_cbs.pop(job_id, None)
+            p_ev = self._pause_flags.setdefault(job_id, threading.Event())
+            p_ev.set()
+            c_ev = self._cancel_flags.get(job_id)
+            if c_ev:
+                c_ev.set()
+
+        job = self.load_job(job_id)
+        if job.status in ("queued", "running"):
+            job.status = "paused"
+            self._append_log(
+                job,
+                "Trabajo pausado por el usuario. Se reanudará desde el último checkpoint guardado.",
+                level="warning",
+            )
+            self._save_job(job)
+        return {"paused": True, "requires_force": False, "job": job.model_dump(mode="json")}
+
+    def pause_all_jobs(self, force: bool = False) -> dict[str, Any]:
+        jobs = [j for j in self.list_jobs() if j.status in ("queued", "running")]
+        if not force:
+            risky = [j for j in jobs if self._is_phase_risky_to_pause(j)]
+            if risky:
+                return {
+                    "paused": False,
+                    "requires_force": True,
+                    "risky_job_ids": [j.job_id for j in risky],
+                    "message": (
+                        "No se puede pausar actualmente: hay trabajos en fase crítica "
+                        f"({', '.join(j.current_phase for j in risky)}) con peligro de perder progreso."
+                    ),
+                }
+        paused_ids: list[str] = []
+        for j in jobs:
+            res = self.pause_job(j.job_id, force=True)
+            if res.get("paused"):
+                paused_ids.append(j.job_id)
+        return {"paused": True, "requires_force": False, "paused_job_ids": paused_ids}
+
+    def resume_all_jobs(self) -> list[dict[str, Any]]:
+        resumed: list[dict[str, Any]] = []
+        for j in self.list_jobs():
+            if j.status == "paused":
+                with self._lock:
+                    self._pause_flags.pop(j.job_id, None)
+                j.status = "queued"
+                j.error_message = None
+                self._append_log(j, "Trabajo reanudado desde pausa.")
+                self._save_job(j)
+                self.start_job_async(j.job_id)
+                resumed.append(j.model_dump(mode="json"))
+        return resumed
+
+    def compute_budget_status(self) -> dict[str, Any]:
+        cfg = self.settings
+        period = (getattr(cfg, "budget_period", "monthly") or "monthly").lower()
+        limit_eur = float(getattr(cfg, "monthly_budget_eur", 25.0) or 25.0)
+        now_dt = datetime.now(timezone.utc)
+        if period == "daily":
+            local_now = datetime.now().astimezone()
+            cutoff = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        elif period == "yearly":
+            cutoff = now_dt - timedelta(days=365)
+        elif period == "fixed":
+            cutoff = None
+        else:
+            period = "monthly"
+            cutoff = now_dt - timedelta(days=30)
+
+        spend_eur = 0.0
+        for j in self.list_jobs():
+            try:
+                dt = datetime.fromisoformat(str(j.created_at).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                dt = now_dt
+            if cutoff is not None and dt < cutoff:
+                continue
+            c_eur = float(j.cost.cost_eur or (float(j.cost.cost_usd or 0.0) * cfg.usd_to_eur_rate))
+            spend_eur += c_eur
+
+        return {
+            "budget_period": period,
+            "budget_amount_eur": round(limit_eur, 4),
+            "budget_spend_eur": round(spend_eur, 4),
+            "budget_exceeded": spend_eur >= limit_eur,
+        }
 
     def update_review_edits(self, job_id: str, clips_payload: list[dict[str, Any]]) -> JobState:
         """Apply user changes made in Review mode (enable/disable, shot swaps, subtitle edits)."""
@@ -528,12 +943,33 @@ class JobManager:
                     clip.visual_hook_end_sec = 0.0
                     clip.visual_hook_spoken_text = ""
 
+            if "intro_curtain_presentation" in upd and upd["intro_curtain_presentation"] in (
+                "tts_curtain",
+                "visual_banner_no_voice",
+                "visual_card_silent",
+            ):
+                new_pres = str(upd["intro_curtain_presentation"])
+                if new_pres != clip.intro_curtain_presentation:
+                    clip.intro_curtain_presentation = new_pres  # type: ignore[assignment]
+                    intro_changed = True
+
+            if "intro_curtain_banner_text" in upd:
+                clip.intro_curtain_banner_text = str(upd["intro_curtain_banner_text"] or "").strip()
+
             if "intro_curtain_text" in upd:
                 new_txt = str(upd["intro_curtain_text"] or "").strip()
                 if new_txt != (clip.intro_curtain_text or "").strip():
                     clip.intro_curtain_text = new_txt
                     clip.intro_curtain_phrases = _split_hook_into_phrases(new_txt, max_phrases=3)
+                    if not clip.intro_curtain_banner_text:
+                        clip.intro_curtain_banner_text = new_txt
                     intro_changed = True
+
+            eff_pres = (
+                clip.intro_curtain_presentation
+                or job.intro_curtain_presentation
+                or getattr(profile.intro_curtain, "presentation_mode", "tts_curtain")
+            )
 
             if clip.intro_curtain_enabled:
                 if not clip.intro_curtain_text.strip() and clip.mapped_words:
@@ -544,10 +980,22 @@ class JobManager:
                     ).strip()
                     clip.intro_curtain_phrases = _split_hook_into_phrases(clip.intro_curtain_text, max_phrases=4)
                     intro_changed = True
+                if not clip.intro_curtain_banner_text.strip():
+                    clip.intro_curtain_banner_text = clip.intro_curtain_text
                 if not clip.intro_curtain_badge:
-                    clip.intro_curtain_badge = (profile.intro_curtain.badge_text or "").strip() or "¿LO SABÍAS?"
+                    clip.intro_curtain_badge = (profile.intro_curtain.badge_text or "").strip() or "CONTEXTO"
                 if intro_changed or not clip.intro_curtain_duration_sec:
-                    if profile.intro_curtain.tts_enabled and clip.intro_curtain_text.strip():
+                    if eff_pres == "visual_banner_no_voice":
+                        clip.intro_curtain_audio_path = None
+                        clip.intro_curtain_duration_sec = 0.0
+                        clip.intro_curtain_word_timings = []
+                    elif eff_pres == "visual_card_silent":
+                        clip.intro_curtain_audio_path = None
+                        clip.intro_curtain_duration_sec = round(
+                            min(2.5, max(1.6, float(profile.intro_curtain.min_sec) * 0.55)), 3
+                        )
+                        clip.intro_curtain_word_timings = []
+                    elif profile.intro_curtain.tts_enabled and clip.intro_curtain_text.strip():
                         ic_wav = cdir / "intro_curtain.wav"
                         tts_res, _ = _synthesize_curtain_tts_with_fallback(
                             clip.intro_curtain_text,
@@ -589,7 +1037,8 @@ class JobManager:
                     clip.outro_curtain_duration_sec = 0.0
 
             if "visual_hook_enabled" in upd and not clip.intro_curtain_enabled:
-                new_hook_val = bool(upd["visual_hook_enabled"])
+                is_cc_clip = job.project_type == "content_creation" or clip.clip_type == "full_content"
+                new_hook_val = False if is_cc_clip else bool(upd["visual_hook_enabled"])
                 if new_hook_val != bool(clip.visual_hook_enabled):
                     hook_toggled = True
                 clip.visual_hook_enabled = new_hook_val
@@ -621,17 +1070,41 @@ class JobManager:
                             sh.custom_image_id = img.id
                             sh.custom_image_filename = img.filename
                             sh.display_mode = img.display_mode
+                            resolved_p = self.store.resolve_custom_image_path(
+                                profile.id, img, self.episode_images_dir(job.job_id)
+                            )
+                            sh.local_media_path = str(resolved_p) if resolved_p else None
+                            sh.review_status = "green"
+                            sh.review_note = f"Imagen asignada: {img.title}"
                         elif new_cid is None and s_upd.get("stock_query"):
                             sh.source_type = "stock_video"
                             sh.custom_image_id = None
                             sh.custom_image_filename = None
                             sh.stock_query = str(s_upd["stock_query"])
                             sh.local_media_path = None
+                            sh.review_status = "yellow"
+                            sh.review_note = "Búsqueda stock pendiente de verificar"
                     if "stock_query" in s_upd and sh.source_type in ("stock_video", "stock_photo", "archive_media"):
                         new_q = str(s_upd["stock_query"]).strip()
                         if new_q and new_q != sh.stock_query:
                             sh.stock_query = new_q
                             sh.local_media_path = None
+                            sh.review_status = "yellow"
+                            sh.review_note = "Búsqueda stock actualizada"
+                    if "review_status" in s_upd and s_upd["review_status"] in ("green", "yellow", "red"):
+                        sh.review_status = s_upd["review_status"]
+                    if "review_note" in s_upd:
+                        sh.review_note = str(s_upd["review_note"] or "")
+                    if "source_type" in s_upd and s_upd["source_type"] in (
+                        "custom_image",
+                        "stock_video",
+                        "stock_photo",
+                        "archive_media",
+                        "title_card",
+                        "quote_card",
+                        "manual_empty",
+                    ):
+                        sh.source_type = s_upd["source_type"]
 
             eff_hook_on = (
                 False
@@ -737,11 +1210,219 @@ class JobManager:
         """Approve a paused Review-mode job and start Phase 5 rendering."""
         job = self.load_job(job_id)
         job.auto_mode = True
+        job.render_policy = "autopilot"
         job.status = "queued"
-        self._append_log(job, "Guion aprobado por el usuario. Iniciando renderizado final...")
+        self._append_log(job, "Revisión aprobada por el usuario. Iniciando renderizado final...")
         self._save_job(job)
         self.start_job_async(job_id)
         return job
+
+    def render_single_clip_async(self, job_id: str, clip_id: str) -> JobState:
+        """Render a single reviewed clip immediately while keeping other pending clips in awaiting_review."""
+        job = self.load_job(job_id)
+        profile = self.store.get_profile(job.profile_id)
+        clip = next((c for c in job.clips if c.id == clip_id), None)
+        if clip is None:
+            raise FileNotFoundError(f"Clip no encontrado: {clip_id}")
+        if not clip.enabled or not clip.storyboard:
+            raise ValueError("El clip seleccionado no está habilitado o no tiene storyboard.")
+        if any(sh.source_type == "manual_empty" or sh.review_status == "red" for sh in clip.storyboard.shots):
+            raise ValueError("Completa primero todos los huecos rojos de este vídeo antes de renderizarlo.")
+        ch = clip.content_hook
+        if ch is not None and ch.enabled:
+            if not (ch.audio_path and Path(ch.audio_path).exists()):
+                raise ValueError("Completa primero el audio del gancho activado antes de renderizar.")
+            if ch.visual_mode == "custom_image" and not (ch.image_path and Path(ch.image_path).exists()):
+                raise ValueError("Añade la imagen del gancho activado antes de renderizar.")
+
+        other_pending = [
+            c
+            for c in job.clips
+            if c.enabled and c.id != clip_id and not (c.render_completed and c.rendered_video_path and Path(c.rendered_video_path).exists())
+        ]
+        if not other_pending:
+            return self.approve_and_resume(job_id)
+
+        with self._lock:
+            existing = self._active_threads.get(job_id)
+            if existing and existing.is_alive():
+                raise ValueError("Este trabajo ya tiene un renderizado en curso. Espera un momento a que termine.")
+
+        def _worker() -> None:
+            try:
+                jdir = self.job_dir(job.job_id)
+                ep_images_dir = self.episode_images_dir(job.job_id)
+                date_prefix = datetime.now().strftime("%Y-%m-%d")
+                ep_slug = make_slug(job.episode_name, max_len=48)
+                if job.output_dir:
+                    out_folder = Path(job.output_dir)
+                elif job.output_dir_override:
+                    cand_out = Path(job.output_dir_override)
+                    out_folder = cand_out if cand_out.is_absolute() else (self.settings.base_dir / cand_out)
+                else:
+                    out_folder = self.settings.output_dir / f"{date_prefix}_{ep_slug}"
+                out_folder.mkdir(parents=True, exist_ok=True)
+                job.output_dir = str(out_folder)
+
+                used_output_names: set[str] = {
+                    Path(c.rendered_video_path).name
+                    for c in job.clips
+                    if c.id != clip_id and c.render_completed and c.rendered_video_path
+                }
+                fname = clip.output_filename or format_output_filename(
+                    clip.score,
+                    clip.clip_type,
+                    clip.metadata.titles[0] if clip.metadata.titles else clip.slug,
+                )
+                if fname in used_output_names:
+                    fname_p = Path(fname)
+                    fname = f"{fname_p.stem}_{clip.id}{fname_p.suffix or '.mp4'}"
+                clip.output_filename = fname
+                out_mp4 = out_folder / fname
+                thumb_jpg = out_mp4.with_suffix(".jpg")
+                meta_json = out_mp4.with_suffix(".json")
+                lic_txt = out_mp4.with_suffix(".licencias.txt")
+
+                eff_subs = (
+                    job.subtitles_enabled
+                    if job.subtitles_enabled is not None
+                    else bool(getattr(profile.subtitles, "enabled", True))
+                )
+                cost_tracker = CostTracker(initial=job.cost, usd_to_eur=self.settings.usd_to_eur_rate)
+                llm_inst: Optional[OpenRouterClient] = None
+                if (self.settings.openrouter_api_key or "").strip():
+                    try:
+                        llm_inst = OpenRouterClient(self.settings, cost_tracker=cost_tracker)
+                    except Exception:
+                        llm_inst = None
+
+                self._append_log(job, f"[{clip.id}] Renderizando vídeo individual: {out_mp4.name}...")
+                self._save_job(job)
+
+                render_final_video(
+                    clip=clip,
+                    profile=profile,
+                    output_mp4=out_mp4,
+                    thumbnail_jpg=thumb_jpg,
+                    store=self.store,
+                    episode_images=job.episode_images,
+                    episode_images_dir=ep_images_dir,
+                    settings=self.settings,
+                    llm=llm_inst,
+                    visual_hook_style_override=job.visual_hook_style,
+                    burn_subtitles=eff_subs,
+                )
+
+                clip.rendered_video_path = str(out_mp4)
+                clip.thumbnail_path = str(thumb_jpg)
+                clip.render_completed = True
+                clip.burned_subtitles = bool(eff_subs)
+                job.cost = cost_tracker.snapshot()
+
+                _, out_lic_warns = write_clip_license_manifest(
+                    dest_path=lic_txt,
+                    clip_id=clip.id,
+                    episode_name=job.episode_name,
+                    visual_credits_audit=clip.visual_credits_audit,
+                )
+                clip.license_manifest_path = str(lic_txt)
+                for lw in out_lic_warns:
+                    if lw not in clip.license_warnings:
+                        clip.license_warnings.append(lw)
+                    if lw not in job.license_warnings:
+                        job.license_warnings.append(lw)
+
+                rendered_dur = get_audio_duration(out_mp4, self.settings) if out_mp4.exists() else (
+                    clip.edl.edited_duration if clip.edl else 0.0
+                )
+                pre_dur = 0.0
+                if (job.project_type == "content_creation" or clip.clip_type == "full_content") and clip.content_hook and clip.content_hook.enabled:
+                    pre_dur = float(clip.content_hook.audio_duration_sec or 0.0)
+                elif clip.intro_curtain_enabled and clip.intro_curtain_presentation != "visual_banner_no_voice":
+                    pre_dur = float(clip.intro_curtain_duration_sec or 0.0)
+
+                sidecar = {
+                    "job_id": job.job_id,
+                    "clip_id": clip.id,
+                    "profile_id": job.profile_id,
+                    "project_type": job.project_type,
+                    "episode_name": job.episode_name,
+                    "clip_type": clip.clip_type,
+                    "aspect_ratio": clip.aspect_ratio,
+                    "score": clip.score,
+                    "burned_subtitles": bool(eff_subs),
+                    "pre_block_duration_sec": round(pre_dur, 3),
+                    "narrative_archetype": clip.narrative_archetype,
+                    "speakers_detected": clip.speakers_detected,
+                    "speaker_color_map": clip.speaker_color_map,
+                    "visual_hook_enabled": clip.visual_hook_enabled,
+                    "visual_hook_end_sec": clip.visual_hook_end_sec,
+                    "visual_hook_spoken_text": clip.visual_hook_spoken_text,
+                    "intro_curtain_enabled": bool(clip.intro_curtain_enabled),
+                    "intro_curtain_presentation": clip.intro_curtain_presentation,
+                    "intro_curtain_text": clip.intro_curtain_text,
+                    "intro_curtain_banner_text": clip.intro_curtain_banner_text,
+                    "intro_curtain_phrases": clip.intro_curtain_phrases,
+                    "intro_curtain_duration_sec": clip.intro_curtain_duration_sec,
+                    "truncated_ending": bool(clip.truncated_ending),
+                    "diarization_confidence": clip.diarization_confidence,
+                    "content_focus_preset": job.content_focus_preset or profile.content_focus_preset,
+                    "user_focus_prompt": job.user_focus_prompt or profile.user_focus_prompt,
+                    "outro_curtain_enabled": bool(clip.outro_curtain_enabled),
+                    "outro_curtain_duration_sec": clip.outro_curtain_duration_sec,
+                    "outro_curtain_audio_mode": profile.outro_curtain.audio_mode if clip.outro_curtain_enabled else None,
+                    "visual_credits_audit": clip.visual_credits_audit,
+                    "license_warnings": clip.license_warnings,
+                    "license_manifest_filename": lic_txt.name,
+                    "standalone_packaging": clip.standalone_packaging,
+                    "duration_sec": round(rendered_dur, 3),
+                    "video_filename": out_mp4.name,
+                    "thumbnail_filename": thumb_jpg.name,
+                    "summary": clip.summary,
+                    "metadata": clip.metadata.model_dump(),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+                meta_json.write_text(json.dumps(sidecar, indent=2, ensure_ascii=False), encoding="utf-8")
+
+                # Reload latest job edits from disk in case user edited other clips while rendering
+                fresh_job = self.load_job(job.job_id)
+                for fc in fresh_job.clips:
+                    if fc.id == clip.id:
+                        fc.rendered_video_path = clip.rendered_video_path
+                        fc.thumbnail_path = clip.thumbnail_path
+                        fc.render_completed = True
+                        fc.burned_subtitles = clip.burned_subtitles
+                        fc.output_filename = clip.output_filename
+                        fc.license_manifest_path = clip.license_manifest_path
+                        fc.license_warnings = clip.license_warnings
+                        break
+                fresh_job.output_dir = str(out_folder)
+                fresh_job.cost = job.cost
+                enabled_now = [c for c in fresh_job.clips if c.enabled]
+                if enabled_now and all(c.render_completed for c in enabled_now):
+                    fresh_job.status = "completed"
+                    fresh_job.overall_progress_pct = 100.0
+                    self._set_phase(fresh_job, "rendering", "completed", 100.0, f"{len(enabled_now)} vídeos exportados")
+                else:
+                    fresh_job.status = "awaiting_review"
+                self._append_log(fresh_job, f"Vídeo individual renderizado: {out_mp4.name} ({rendered_dur:.1f}s).")
+                self._save_job(fresh_job)
+            except Exception as exc:
+                try:
+                    err_job = self.load_job(job_id)
+                    self._append_log(err_job, f"Error renderizando vídeo {clip_id}: {exc}", level="error")
+                    self._save_job(err_job)
+                except Exception:
+                    pass
+            finally:
+                with self._lock:
+                    self._active_threads.pop(job_id, None)
+
+        th = threading.Thread(target=_worker, daemon=True, name=f"single-render-{job_id}-{clip_id}")
+        with self._lock:
+            self._active_threads[job_id] = th
+        th.start()
+        return self.load_job(job_id)
 
     def confirm_topic_selection(
         self,
@@ -818,8 +1499,18 @@ class JobManager:
                     profile.intro_curtain,
                     c_obj,
                     visual_bible=job.visual_bible,
+                    mode_override=job.intro_curtain_mode,
                 )
                 c_obj.intro_curtain_enabled = init_ic
+            if c_obj.intro_curtain_enabled and not c_obj.intro_curtain_presentation:
+                _, pres_def = _resolve_intro_curtain_policy_and_presentation(
+                    job.intro_curtain_mode,
+                    job.intro_curtain_presentation,
+                    job.intro_curtain_enabled,
+                    profile.intro_curtain,
+                    c_obj.clip_type,
+                )
+                c_obj.intro_curtain_presentation = pres_def  # type: ignore[assignment]
             if c_obj.outro_curtain_enabled is None:
                 c_obj.outro_curtain_enabled = _resolve_curtain_enabled(
                     job.outro_curtain_enabled, profile.outro_curtain, c_obj.clip_type
@@ -892,6 +1583,12 @@ class JobManager:
             call_log_cb=lambda m: self._append_log(job, m),
             telemetry_cb=lambda ev: self._append_event(job_id, ev),
         )
+        ep_brief = resolve_editorial_brief(
+            profile,
+            user_focus_prompt=job.user_focus_prompt,
+            content_focus_preset=job.content_focus_preset,
+            focus_strictness=job.focus_strictness,
+        )
         cand = propose_clip_from_block(
             block_index=block_index,
             clip_type=clip_type,  # type: ignore[arg-type]
@@ -902,6 +1599,7 @@ class JobManager:
             llm=llm,
             visual_bible=job.visual_bible,
             block_map=job.editorial_blocks,
+            editorial_brief=ep_brief,
         )
         job.cost = cost_tracker.snapshot()
         job.candidate_pool.append(cand)
@@ -1164,7 +1862,14 @@ class JobManager:
         try:
             job.status = "running"
             job.error_message = None
-            self._append_log(job, f"Iniciando trabajo '{job.episode_name}' con perfil '{profile.name}'.", log_cb=log_cb)
+            budget = resolve_parallelism_budget(job.performance_mode)
+            self._append_log(
+                job,
+                f"Iniciando trabajo '{job.episode_name}' con perfil '{profile.name}' "
+                f"(rendimiento={job.performance_mode}: whisper_threads={budget['whisper_threads']}, "
+                f"llm_workers={budget['llm_workers']}, render_clips={budget['render_clip_workers']}x{budget['render_shot_workers']}h).",
+                log_cb=log_cb,
+            )
             self._save_job(job)
 
             hb_thread = threading.Thread(
@@ -1301,6 +2006,7 @@ class JobManager:
                     language=profile.language or None,
                     progress_cb=on_whisper_pct,
                     settings=self.settings,
+                    cpu_threads_override=budget["whisper_threads"],
                 )
                 job.detected_language = detected_lang
 
@@ -1340,12 +2046,112 @@ class JobManager:
                 self._save_job(job)
 
             # ------------------------------------------------------------------
-            # PHASE 2: Adaptive 2-Level Editorial Engine (OpenRouter)
+            # PHASE 2: Content Creation (Full Voiceover) OR Podcast Repurposing
             # ------------------------------------------------------------------
             self._check_cancel(cancel_ev)
             p2 = next(ph for ph in job.phases if ph.phase == "editorial")
             if p2.status == "completed" and (job.clips or (job.execution_mode == "semi_auto" and (job.candidate_pool or job.rejected_candidates or job.editorial_blocks))):
                 self._append_log(job, f"Checkpoint Fase 2 reutilizado ({len(job.clips)} clips).", log_cb=log_cb)
+            elif job.project_type == "content_creation":
+                self._set_phase(job, "editorial", "running", 15.0, "Analizando locución completa y Biblia Visual...")
+                self._save_job(job)
+
+                if not sentences:
+                    raise RuntimeError("No se detectó voz transcrita en la locución para crear el vídeo.")
+
+                glossary, visual_bible, cc_meta = prepare_content_creation_context(
+                    sentences=sentences,
+                    episode_name=job.episode_name,
+                    profile=profile,
+                    llm=get_llm(),
+                    user_focus_prompt=job.user_focus_prompt or "",
+                )
+                sync_cost()
+                if glossary:
+                    from backend.core.editorial_engine import apply_glossary_to_sentences
+
+                    sentences[:] = apply_glossary_to_sentences(sentences, glossary)
+
+                full_start = float(sentences[0].start) if sentences else 0.0
+                full_end = max(float(job.audio_duration_sec or 0.0), float(sentences[-1].end))
+                eff_aspect_mode = job.content_aspect_mode or profile.content_aspect_mode or "auto_by_duration"
+                cc_aspect = _resolve_content_aspect_ratio(eff_aspect_mode, full_end - full_start)
+                main_title = cc_meta.titles[0] if cc_meta.titles else job.episode_name
+                hook_sugg = (
+                    (cc_meta.hook_text or "").strip()
+                    or (cc_meta.cliffhanger_question or "").strip()
+                    or (sentences[0].text.strip()[:160] if sentences else main_title)
+                )
+                cc_clip = ClipCandidate(
+                    id=f"full_content_01_{make_slug(main_title)[:20]}",
+                    candidate_id="full_content_01",
+                    original_title=main_title,
+                    clip_type="full_content",
+                    aspect_ratio=cc_aspect,
+                    score=100,
+                    slug=make_slug(main_title),
+                    summary=cc_meta.description or "",
+                    hook_reason="Locución completa de creación de contenido",
+                    enabled=True,
+                    start_sentence_id=sentences[0].id,
+                    end_sentence_id=sentences[-1].id,
+                    orig_start=0.0,
+                    orig_end=round(full_end, 3),
+                    estimated_post_cut_sec=round(max(1.0, full_end), 2),
+                    narrative_spans=[
+                        NarrativeSpan(
+                            start_sentence_id=sentences[0].id,
+                            end_sentence_id=sentences[-1].id,
+                            orig_start=0.0,
+                            orig_end=round(full_end, 3),
+                            role="core",
+                        )
+                    ],
+                    speakers_detected=episode_speakers,
+                    visual_hook_enabled=False,
+                    intro_curtain_enabled=False,
+                    outro_curtain_enabled=False,
+                    content_hook=ContentHookConfig(
+                        enabled=False,
+                        suggested_text=hook_sugg[:200],
+                        text=hook_sugg[:200],
+                    ),
+                    metadata=cc_meta,
+                    output_filename=format_output_filename(100, "full_content", main_title),
+                )
+
+                job.episode_glossary = glossary
+                job.visual_bible = visual_bible
+                job.editorial_blocks = []
+                job.rejected_candidates = []
+                job.clips = [cc_clip]
+                job.candidate_pool = [cc_clip]
+                (jdir / "editorial_map.json").write_text(
+                    json.dumps(
+                        {
+                            "project_type": "content_creation",
+                            "blocks": [],
+                            "episode_glossary": glossary,
+                            "visual_bible": visual_bible,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                self._set_phase(
+                    job,
+                    "editorial",
+                    "completed",
+                    100.0,
+                    f"Vídeo único listo ({cc_aspect}, {full_end:.1f}s)",
+                )
+                self._append_log(
+                    job,
+                    f"Fase 2 (Crear contenido) completada: 1 vídeo completo ({cc_aspect}) | glosario={len(glossary)} términos.",
+                    log_cb=log_cb,
+                )
+                self._save_job(job)
             else:
                 self._set_phase(job, "editorial", "running", 5.0, "Analizando estructura editorial y sub-ángulos con IA...")
                 self._save_job(job)
@@ -1356,18 +2162,32 @@ class JobManager:
                     self._set_phase(job, "editorial", "running", pct, msg, substep=msg)
                     self._save_job(job)
 
-                intro_for_shorts = _resolve_curtain_enabled(
-                    job.intro_curtain_enabled, profile.intro_curtain, "short_conclusive"
+                ep_brief = resolve_editorial_brief(
+                    profile,
+                    user_focus_prompt=job.user_focus_prompt,
+                    content_focus_preset=job.content_focus_preset,
+                    focus_strictness=job.focus_strictness,
+                )
+                intro_mode, intro_pres = _resolve_intro_curtain_policy_and_presentation(
+                    job.intro_curtain_mode,
+                    job.intro_curtain_presentation,
+                    job.intro_curtain_enabled,
+                    profile.intro_curtain,
+                    "short_conclusive",
                 )
                 outro_for_shorts = _resolve_curtain_enabled(
                     job.outro_curtain_enabled, profile.outro_curtain, "short_conclusive"
                 )
-                intro_mode = str(getattr(profile.intro_curtain, "mode", "auto_if_needed") or "auto_if_needed").lower()
-                intro_reserve = (
-                    (min(5.2, float(profile.intro_curtain.max_sec)) if intro_mode == "always" else min(4.8, float(profile.intro_curtain.max_sec)))
-                    if intro_for_shorts
-                    else 0.0
-                )
+                if intro_mode == "off" or intro_pres == "visual_banner_no_voice":
+                    intro_reserve = 0.0
+                elif intro_pres == "visual_card_silent":
+                    intro_reserve = 2.4
+                else:
+                    intro_reserve = (
+                        min(5.2, float(profile.intro_curtain.max_sec))
+                        if intro_mode == "always"
+                        else min(4.8, float(profile.intro_curtain.max_sec))
+                    )
                 outro_reserve = max(float(profile.outro_curtain.duration_sec), 5.5) if outro_for_shorts else 0.0
                 shorts_reserve = intro_reserve + outro_reserve
 
@@ -1389,6 +2209,9 @@ class JobManager:
                     log_cb=lambda m: self._append_log(job, m, log_cb=log_cb),
                     telemetry_cb=record_telemetry,
                     catalog_out=catalog_out,
+                    llm_workers=budget["llm_workers"],
+                    editorial_brief=ep_brief,
+                    intro_curtain_mode_override=intro_mode,
                 )
                 sync_cost()
                 for w in ed_warnings:
@@ -1408,14 +2231,24 @@ class JobManager:
                 for c in selected_clips:
                     if not c.original_title and c.metadata.titles:
                         c.original_title = c.metadata.titles[0]
+                    c_mode, c_pres = _resolve_intro_curtain_policy_and_presentation(
+                        job.intro_curtain_mode,
+                        getattr(c, "intro_curtain_presentation", None) or job.intro_curtain_presentation,
+                        job.intro_curtain_enabled,
+                        profile.intro_curtain,
+                        c.clip_type,
+                    )
                     if c.intro_curtain_enabled is None:
                         init_ic, _ = _resolve_clip_intro_curtain_enabled(
                             job.intro_curtain_enabled,
                             profile.intro_curtain,
                             c,
                             visual_bible=visual_bible,
+                            mode_override=c_mode,
                         )
                         c.intro_curtain_enabled = init_ic
+                    if c.intro_curtain_enabled and not c.intro_curtain_presentation:
+                        c.intro_curtain_presentation = c_pres  # type: ignore[assignment]
                     if c.outro_curtain_enabled is None:
                         c.outro_curtain_enabled = _resolve_curtain_enabled(
                             job.outro_curtain_enabled, profile.outro_curtain, c.clip_type
@@ -1428,7 +2261,7 @@ class JobManager:
                     self._append_log(
                         job,
                         f"[{c.id}] Ángulo={c.angle_id or '-'} ({c.angle_theme or c.summary[:55]}) | "
-                        f"auditor={pkg_info.get('audit_action', 'pass')} | intro_IA={'sí' if c.intro_curtain_enabled else 'no (voz podcast)'}",
+                        f"auditor={pkg_info.get('audit_action', 'pass')} | intro={'sí (' + (c.intro_curtain_presentation or c_pres) + ')' if c.intro_curtain_enabled else 'no (voz podcast)'}",
                         log_cb=log_cb,
                     )
 
@@ -1455,7 +2288,7 @@ class JobManager:
                 )
                 self._save_job(job)
 
-            if job.execution_mode == "semi_auto" and not job.topics_confirmed:
+            if job.project_type == "podcast_repurposing" and job.execution_mode == "semi_auto" and not job.topics_confirmed:
                 job.status = "awaiting_topic_selection"
                 self._append_log(
                     job,
@@ -1474,7 +2307,10 @@ class JobManager:
             # ------------------------------------------------------------------
             self._check_cancel(cancel_ev)
             p3 = next(ph for ph in job.phases if ph.phase == "audio_edit")
-            if p3.status != "completed":
+            if p3.status != "completed" or any(
+                not (c.clean_wav_path and Path(c.clean_wav_path).exists())
+                for c in job.clips
+            ):
                 self._set_phase(job, "audio_edit", "running", 2.0, "Preparando transcripción de precisión...")
                 self._save_job(job)
 
@@ -1486,13 +2322,17 @@ class JobManager:
 
                 cached_outro_path: Optional[Path] = None
                 cached_outro_dur = float(profile.outro_curtain.duration_sec)
-                needs_outro_any = any(
-                    _resolve_curtain_enabled(
-                        c.outro_curtain_enabled if c.outro_curtain_enabled is not None else job.outro_curtain_enabled,
-                        profile.outro_curtain,
-                        c.clip_type,
+                needs_outro_any = (
+                    False
+                    if job.project_type == "content_creation"
+                    else any(
+                        _resolve_curtain_enabled(
+                            c.outro_curtain_enabled if c.outro_curtain_enabled is not None else job.outro_curtain_enabled,
+                            profile.outro_curtain,
+                            c.clip_type,
+                        )
+                        for c in job.clips
                     )
-                    for c in job.clips
                 )
                 if needs_outro_any:
                     cached_outro_path, cached_outro_dur, outro_note = _resolve_profile_outro_curtain_audio(
@@ -1521,76 +2361,33 @@ class JobManager:
                 ]
 
                 total_c = len(job.clips)
-                for idx, clip in enumerate(job.clips):
+                whisper_lock = threading.Lock()
+                phase3_lock = threading.Lock()
+                post_workers = max(1, int(budget["phase3_post_workers"]))
+
+                def _finish_clip_phase3(
+                    idx: int,
+                    clip: ClipCandidate,
+                    words: list[WordTimestamp],
+                    cdir: Path,
+                    clean_wav: Path,
+                    preview_mp3: Path,
+                    spans_list: list[tuple[float, float]],
+                ) -> None:
                     self._check_cancel(cancel_ev)
-                    cdir = jdir / "clips" / clip.id
-                    cdir.mkdir(parents=True, exist_ok=True)
-                    clean_wav = cdir / "clean.wav"
-                    preview_mp3 = cdir / "preview.mp3"
-
-                    if clip.edl and clean_wav.exists() and preview_mp3.exists():
-                        continue
-
-                    self._set_phase(
-                        job,
-                        "audio_edit",
-                        "running",
-                        (idx / total_c) * 100.0,
-                        f"Pasada 2 + EDL en {clip.id} ({idx + 1}/{total_c})...",
-                        substep=f"Transcribiendo Pasada 2 ({clip.id})",
-                        items_done=idx,
-                        items_total=total_c,
-                    )
-                    self._save_job(job)
-
-                    spans_list = (
-                        [(float(sp.orig_start), float(sp.orig_end)) for sp in clip.narrative_spans]
-                        if clip.narrative_spans
-                        else [(float(clip.orig_start), float(clip.orig_end))]
-                    )
-                    last_p3_save = [0.0]
-
-                    def on_p2_pct(pct_w: float, msg_w: str) -> None:
-                        self._check_cancel(cancel_ev)
-                        overall_p3 = ((idx + (pct_w / 100.0) * 0.85) / max(1, total_c)) * 100.0
-                        self._set_phase(
-                            job,
-                            "audio_edit",
-                            "running",
-                            overall_p3,
-                            f"Pasada 2 + EDL en {clip.id} ({idx + 1}/{total_c})...",
-                            substep=f"[{clip.id}] {msg_w}",
-                            items_done=idx,
-                            items_total=total_c,
-                        )
-                        now_m = time.monotonic()
-                        if now_m - last_p3_save[0] >= 3.0:
-                            last_p3_save[0] = now_m
-                            try:
-                                self._save_job(job)
-                            except Exception:
-                                pass
-
-                    words = transcribe_spans_precision(
-                        src_audio,
-                        spans_list,
-                        language=job.detected_language or profile.language or None,
-                        initial_prompt=proper_nouns_prompt,
-                        work_dir=cdir,
-                        settings=self.settings,
-                        reference_sentences=sentences,
-                        progress_cb=on_p2_pct,
-                    )
                     try:
+                        with phase3_lock:
+                            glossary_snap = dict(job.episode_glossary)
                         p2_fixes = refine_clip_glossary_from_pass2(
                             words=words,
                             visual_bible=job.visual_bible,
-                            existing_glossary=job.episode_glossary,
+                            existing_glossary=glossary_snap,
                             llm=get_llm(),
                         )
                         sync_cost()
                         if p2_fixes:
-                            job.episode_glossary = {**job.episode_glossary, **p2_fixes}
+                            with phase3_lock:
+                                job.episode_glossary = {**job.episode_glossary, **p2_fixes}
                             self._append_log(
                                 job,
                                 f"[{clip.id}] Glosario Pasada 2 +{len(p2_fixes)} correcciones: "
@@ -1599,12 +2396,21 @@ class JobManager:
                             )
                     except Exception:
                         pass
-                    words = apply_glossary_to_words(words, job.episode_glossary)
+                    with phase3_lock:
+                        glossary_snap = dict(job.episode_glossary)
+                    words = apply_glossary_to_words(words, glossary_snap)
                     clip.precision_words = words
 
                     spans_list = snap_spans_to_word_edges(spans_list, words)
                     spans_list = trim_pass2_edge_orphans(spans_list, words)
-                    if spans_list:
+                    if job.project_type == "content_creation" or clip.clip_type == "full_content":
+                        spans_list = [(0.0, max(float(job.audio_duration_sec or 0.0), float(words[-1].end) if words else 1.0))]
+                        clip.orig_start = 0.0
+                        clip.orig_end = spans_list[0][1]
+                        if clip.narrative_spans:
+                            clip.narrative_spans[0].orig_start = 0.0
+                            clip.narrative_spans[0].orig_end = spans_list[0][1]
+                    elif spans_list:
                         clip.orig_start = min(s for s, _ in spans_list)
                         clip.orig_end = max(e for _, e in spans_list)
                         if clip.narrative_spans and len(clip.narrative_spans) == len(spans_list):
@@ -1622,27 +2428,54 @@ class JobManager:
                         music_intervals=music_intervals,
                     )
 
+                    is_full_content_clip = (job.project_type == "content_creation" or clip.clip_type == "full_content")
+                    if is_full_content_clip:
+                        eff_aspect_mode = job.content_aspect_mode or profile.content_aspect_mode or "auto_by_duration"
+                        clip.aspect_ratio = _resolve_content_aspect_ratio(eff_aspect_mode, float(edl.edited_duration))
+                        clip.intro_curtain_enabled = False
+                        clip.outro_curtain_enabled = False
+
                     # Post-cut boundary-safe window adjustment for single-span clips (subtract curtain time on Shorts)
-                    intro_on, _ = _resolve_clip_intro_curtain_enabled(
+                    intro_mode_c, intro_pres_c = _resolve_intro_curtain_policy_and_presentation(
+                        job.intro_curtain_mode,
+                        getattr(clip, "intro_curtain_presentation", None) or job.intro_curtain_presentation,
                         job.intro_curtain_enabled,
                         profile.intro_curtain,
-                        clip,
-                        mapped_words=mapped_words,
-                        visual_bible=job.visual_bible,
-                    )
-                    outro_on = _resolve_curtain_enabled(
-                        clip.outro_curtain_enabled if clip.outro_curtain_enabled is not None else job.outro_curtain_enabled,
-                        profile.outro_curtain,
                         clip.clip_type,
+                    )
+                    intro_on, _ = (
+                        (False, "modo creación de contenido")
+                        if is_full_content_clip
+                        else _resolve_clip_intro_curtain_enabled(
+                            job.intro_curtain_enabled,
+                            profile.intro_curtain,
+                            clip,
+                            mapped_words=mapped_words,
+                            visual_bible=job.visual_bible,
+                            mode_override=intro_mode_c,
+                        )
+                    )
+                    outro_on = (
+                        False
+                        if is_full_content_clip
+                        else _resolve_curtain_enabled(
+                            clip.outro_curtain_enabled if clip.outro_curtain_enabled is not None else job.outro_curtain_enabled,
+                            profile.outro_curtain,
+                            clip.clip_type,
+                        )
                     )
                     raw_win = (
                         profile.quotas.shorts_window
                         if clip.clip_type.startswith("short")
                         else (profile.quotas.medium_window if clip.clip_type == "medium" else profile.quotas.long_window)
                     )
+                    intro_time_res = (
+                        0.0
+                        if (not intro_on or intro_pres_c == "visual_banner_no_voice")
+                        else (2.4 if intro_pres_c == "visual_card_silent" else min(5.2, float(profile.intro_curtain.max_sec)))
+                    )
                     short_res_s = (
-                        (min(5.2, float(profile.intro_curtain.max_sec)) if intro_on else 0.0)
-                        + (float(cached_outro_dur) if outro_on else 0.0)
+                        (intro_time_res + (float(cached_outro_dur) if outro_on else 0.0))
                         if clip.clip_type.startswith("short")
                         else 0.0
                     )
@@ -1650,7 +2483,7 @@ class JobManager:
                     win_max_sec = (
                         max(win_min_sec + 8.0, raw_win.max_sec - short_res_s) if short_res_s > 0 else raw_win.max_sec
                     )
-                    if len(spans_list) <= 1 and job.audio_duration_sec * 0.90 >= win_min_sec and sentences:
+                    if (not is_full_content_clip) and len(spans_list) <= 1 and job.audio_duration_sec * 0.90 >= win_min_sec and sentences:
                         id_to_idx = {s.id: i for i, s in enumerate(sentences)}
                         s_idx = id_to_idx.get(clip.start_sentence_id)
                         e_idx = id_to_idx.get(clip.end_sentence_id)
@@ -1713,16 +2546,20 @@ class JobManager:
                             if new_end > max_cov + 0.15:
                                 delta_spans.append((max_cov - 0.15, new_end))
                             if delta_spans:
-                                new_delta_words = transcribe_spans_precision(
-                                    src_audio,
-                                    delta_spans,
-                                    language=job.detected_language or profile.language or None,
-                                    initial_prompt=proper_nouns_prompt,
-                                    work_dir=cdir,
-                                    settings=self.settings,
-                                    reference_sentences=sentences,
-                                )
-                                new_delta_words = apply_glossary_to_words(new_delta_words, job.episode_glossary)
+                                with whisper_lock:
+                                    new_delta_words = transcribe_spans_precision(
+                                        src_audio,
+                                        delta_spans,
+                                        language=job.detected_language or profile.language or None,
+                                        initial_prompt=proper_nouns_prompt,
+                                        work_dir=cdir,
+                                        settings=self.settings,
+                                        reference_sentences=sentences,
+                                        cpu_threads_override=budget["whisper_threads"],
+                                    )
+                                with phase3_lock:
+                                    glossary_snap = dict(job.episode_glossary)
+                                new_delta_words = apply_glossary_to_words(new_delta_words, glossary_snap)
                                 merged_w = list(words)
                                 for nw in new_delta_words:
                                     if not any(abs(nw.start - ew.start) < 0.08 for ew in merged_w):
@@ -1796,11 +2633,18 @@ class JobManager:
                         draft_sentences=sentences,
                         edl_segments=edl.segments,
                     )
+                    diar_ok, diar_conf, diar_note = evaluate_speaker_stability(mapped_words)
+                    clip.diarization_confidence = diar_conf
+                    if not diar_ok and len(clip_speakers) > 1:
+                        sole_sp = clip_speakers[0] if clip_speakers else "SPEAKER_01"
+                        mapped_words = [w.model_copy(update={"speaker": sole_sp}) for w in mapped_words]
+                        clip_speakers = [sole_sp]
+                        self._append_log(job, f"[{clip.id}] {diar_note}", level="warning", log_cb=log_cb)
                     clip.edl = edl
                     clip.mapped_words = mapped_words
                     clip.speakers_detected = clip_speakers
                     full_cmap = assign_speaker_colors(
-                        episode_speakers if len(episode_speakers) >= 2 else clip_speakers,
+                        episode_speakers if (diar_ok and len(episode_speakers) >= 2) else clip_speakers,
                         profile.subtitles.speaker_palette,
                         default_highlight=profile.subtitles.highlight_color,
                     )
@@ -1816,48 +2660,85 @@ class JobManager:
                     if clip.metadata.chapters:
                         clip.metadata.chapters = mapper.map_chapters(clip.metadata.chapters)
 
-                    intro_on, intro_reason = _resolve_clip_intro_curtain_enabled(
+                    ep_brief_p3 = resolve_editorial_brief(
+                        profile,
+                        user_focus_prompt=job.user_focus_prompt,
+                        content_focus_preset=job.content_focus_preset,
+                        focus_strictness=job.focus_strictness,
+                    )
+                    eff_mode_p3, eff_pres_p3 = _resolve_intro_curtain_policy_and_presentation(
+                        job.intro_curtain_mode,
+                        getattr(clip, "intro_curtain_presentation", None) or job.intro_curtain_presentation,
                         job.intro_curtain_enabled,
                         profile.intro_curtain,
-                        clip,
-                        mapped_words=mapped_words,
-                        visual_bible=job.visual_bible,
+                        clip.clip_type,
+                    )
+                    intro_on, intro_reason = (
+                        (False, "modo creación de contenido")
+                        if is_full_content_clip
+                        else _resolve_clip_intro_curtain_enabled(
+                            job.intro_curtain_enabled,
+                            profile.intro_curtain,
+                            clip,
+                            mapped_words=mapped_words,
+                            visual_bible=job.visual_bible,
+                            mode_override=eff_mode_p3,
+                        )
                     )
                     clip.intro_curtain_enabled = bool(intro_on)
                     clip.outro_curtain_enabled = bool(outro_on)
 
                     if clip.intro_curtain_enabled:
+                        clip.intro_curtain_presentation = eff_pres_p3  # type: ignore[assignment]
                         clip.visual_hook_enabled = False
                         clip.visual_hook_end_sec = 0.0
                         clip.visual_hook_spoken_text = ""
 
                         if (clip.intro_curtain_text or "").strip():
+                            if not (clip.intro_curtain_banner_text or "").strip():
+                                clip.intro_curtain_banner_text = clip.intro_curtain_text
                             self._append_log(
                                 job,
-                                f"[{clip.id}] Cortinilla IA pre-validada en Dirección Editorial: \"{clip.intro_curtain_text}\"",
+                                f"[{clip.id}] Cortinilla [{eff_pres_p3}] pre-validada: \"{clip.intro_curtain_text}\"",
                                 log_cb=log_cb,
                             )
                         else:
+                            with phase3_lock:
+                                intros_snap = list(phase3_used_intros)
                             script = generate_intro_curtain_script(
                                 clip,
                                 profile,
                                 job.visual_bible,
                                 get_llm(),
-                                already_used_intros=phase3_used_intros,
+                                already_used_intros=intros_snap,
+                                editorial_brief=ep_brief_p3,
                             )
                             sync_cost()
                             clip.intro_curtain_text = script["spoken_hook"]
+                            clip.intro_curtain_banner_text = script.get("visual_context_banner") or script["spoken_hook"]
                             clip.intro_curtain_phrases = script["phrases"]
                             clip.intro_curtain_badge = script["badge"]
                             if clip.intro_curtain_text.strip():
-                                phase3_used_intros.append(clip.intro_curtain_text.strip())
+                                with phase3_lock:
+                                    phase3_used_intros.append(clip.intro_curtain_text.strip())
                             self._append_log(
                                 job,
-                                f"[{clip.id}] Cortinilla IA ({intro_reason}): \"{clip.intro_curtain_text}\"",
+                                f"[{clip.id}] Cortinilla [{eff_pres_p3}] ({intro_reason}): \"{clip.intro_curtain_text}\"",
                                 log_cb=log_cb,
                             )
 
-                        if profile.intro_curtain.tts_enabled:
+                        if eff_pres_p3 == "visual_banner_no_voice":
+                            clip.intro_curtain_audio_path = None
+                            clip.intro_curtain_duration_sec = 0.0
+                            clip.intro_curtain_word_timings = []
+                        elif eff_pres_p3 == "visual_card_silent":
+                            clip.intro_curtain_audio_path = None
+                            clip.intro_curtain_duration_sec = round(
+                                min(2.5, max(1.6, float(profile.intro_curtain.min_sec) * 0.55)),
+                                3,
+                            )
+                            clip.intro_curtain_word_timings = []
+                        elif profile.intro_curtain.tts_enabled:
                             ic_wav = cdir / "intro_curtain.wav"
                             tts_res, tts_warn = _synthesize_curtain_tts_with_fallback(
                                 clip.intro_curtain_text,
@@ -1887,6 +2768,7 @@ class JobManager:
                             clip.intro_curtain_word_timings = []
                     else:
                         clip.intro_curtain_text = ""
+                        clip.intro_curtain_banner_text = ""
                         clip.intro_curtain_phrases = []
                         clip.intro_curtain_badge = ""
                         clip.intro_curtain_audio_path = None
@@ -1894,15 +2776,30 @@ class JobManager:
                         clip.intro_curtain_word_timings = []
                         self._append_log(
                             job,
-                            f"[{clip.id}] Sin cortinilla IA inicial ({intro_reason}).",
+                            f"[{clip.id}] Sin cortinilla inicial ({intro_reason}).",
                             log_cb=log_cb,
                         )
                         hook_on = (
-                            clip.visual_hook_enabled
-                            if clip.visual_hook_enabled is not None
-                            else profile.subtitles.visual_hook_enabled
+                            False
+                            if is_full_content_clip
+                            else (
+                                clip.visual_hook_enabled
+                                if clip.visual_hook_enabled is not None
+                                else profile.subtitles.visual_hook_enabled
+                            )
                         )
                         clip.visual_hook_enabled = bool(hook_on)
+                        if is_full_content_clip and clip.content_hook is None:
+                            h_sugg = (
+                                (clip.metadata.hook_text or "").strip()
+                                or (clip.metadata.cliffhanger_question or "").strip()
+                                or (clip.metadata.titles[0] if clip.metadata.titles else clip.original_title)
+                            )
+                            clip.content_hook = ContentHookConfig(
+                                enabled=False,
+                                suggested_text=h_sugg[:200],
+                                text=h_sugg[:200],
+                            )
                         if clip.visual_hook_enabled:
                             hook_end, hook_text, _ = compute_visual_hook_segment(clip.mapped_words)
                             clip.visual_hook_end_sec = hook_end
@@ -1911,87 +2808,242 @@ class JobManager:
                             clip.visual_hook_end_sec = 0.0
                             clip.visual_hook_spoken_text = ""
 
-                    # Enforce hard Shorts max duration cap (intro + clean body + outro <= raw_win.max_sec)
+                    # Enforce Shorts max duration cap cleanly: try compacting silences before truncating ending
                     if clip.clip_type.startswith("short"):
                         eff_outro_s = float(cached_outro_dur) if outro_on else 0.0
                         curtain_total_s = float(clip.intro_curtain_duration_sec or 0.0) + eff_outro_s
                         total_final_est = curtain_total_s + float(edl.edited_duration)
                         max_short_s = float(raw_win.max_sec)
-                        if total_final_est > max_short_s + 0.05 and len(mapped_words) >= 8:
-                            target_body_max = max(12.0, max_short_s - curtain_total_s - 0.35)
-                            cut_orig_end: Optional[float] = None
-                            # Prefer clean terminal punctuation boundary
-                            for mw in reversed(mapped_words):
-                                if mw.end <= target_body_max and str(mw.word or "").strip().endswith((".", "?", "!")):
-                                    cut_orig_end = float(mw.orig_end)
-                                    break
-                            if cut_orig_end is None:
+                        tolerance_cap_s = max_short_s + 2.5
+                        if total_final_est > tolerance_cap_s and len(mapped_words) >= 8:
+                            tight_audio = profile.audio.model_copy(
+                                update={
+                                    "remove_silences": True,
+                                    "min_silence_sec": max(0.28, float(profile.audio.min_silence_sec) * 0.65),
+                                    "keep_silence_padding_ms": min(75, int(profile.audio.keep_silence_padding_ms)),
+                                }
+                            )
+                            edl_tight, mapper_tight, words_tight = build_edl_for_spans(
+                                clip.id,
+                                spans_list,
+                                words,
+                                silences,
+                                tight_audio,
+                                non_speech_intervals=non_speech_intervals,
+                                music_intervals=music_intervals,
+                            )
+                            if (curtain_total_s + float(edl_tight.edited_duration)) <= tolerance_cap_s:
+                                edl, mapper, mapped_words = edl_tight, mapper_tight, words_tight
+                                render_clean_audio(
+                                    source_audio=src_audio,
+                                    edl_plan=edl,
+                                    output_wav=clean_wav,
+                                    audio_config=tight_audio,
+                                    bg_music_path=bg_music_path,
+                                    preview_mp3_path=preview_mp3,
+                                    settings=self.settings,
+                                )
+                                mapped_words, clip_speakers = diarize_clip_words(
+                                    clean_wav,
+                                    mapped_words,
+                                    settings=self.settings,
+                                    episode_speakers=episode_speakers,
+                                    draft_sentences=sentences,
+                                    edl_segments=edl.segments,
+                                )
+                                diar_ok_t, diar_conf_t, _ = evaluate_speaker_stability(mapped_words)
+                                clip.diarization_confidence = diar_conf_t
+                                if not diar_ok_t and len(clip_speakers) > 1:
+                                    sole_sp = clip_speakers[0]
+                                    mapped_words = [w.model_copy(update={"speaker": sole_sp}) for w in mapped_words]
+                                    clip_speakers = [sole_sp]
+                                clip.edl = edl
+                                clip.mapped_words = mapped_words
+                                clip.speakers_detected = clip_speakers
+                                self._append_log(
+                                    job,
+                                    f"[{clip.id}] Silencios compactados para evitar amputación de final "
+                                    f"({total_final_est:.1f}s -> {curtain_total_s + edl.edited_duration:.1f}s).",
+                                    log_cb=log_cb,
+                                )
+                            else:
+                                target_body_max = max(12.0, tolerance_cap_s - curtain_total_s - 0.35)
+
+                                def _ed_to_orig_t(ed_t: float) -> Optional[float]:
+                                    for seg in (edl.segments or []):
+                                        if float(seg.out_start) - 0.05 <= ed_t <= float(seg.out_end) + 0.05:
+                                            seg_span = max(0.0, float(seg.orig_end) - float(seg.orig_start))
+                                            off = max(0.0, min(seg_span, ed_t - float(seg.out_start)))
+                                            return float(seg.orig_start) + off
+                                    return None
+
+                                cut_orig_end: Optional[float] = None
                                 for mw in reversed(mapped_words):
-                                    if mw.end <= target_body_max:
-                                        cut_orig_end = float(mw.orig_end)
-                                        break
-                            if cut_orig_end is not None:
-                                trimmed_spans = [
-                                    (sp_s, min(sp_e, cut_orig_end + 0.05))
-                                    for sp_s, sp_e in spans_list
-                                    if sp_s + 1.5 < min(sp_e, cut_orig_end + 0.05)
-                                ]
-                                if trimmed_spans:
-                                    spans_list = trimmed_spans
-                                    clip.orig_start = min(s for s, _ in spans_list)
-                                    clip.orig_end = max(e for _, e in spans_list)
-                                    if clip.narrative_spans:
-                                        clip.narrative_spans = [
-                                            sp_obj.model_copy(update={"orig_start": ns, "orig_end": ne})
-                                            for sp_obj, (ns, ne) in zip(clip.narrative_spans, spans_list)
-                                        ]
-                                    edl, mapper, mapped_words = build_edl_for_spans(
-                                        clip.id,
-                                        spans_list,
-                                        words,
-                                        silences,
-                                        profile.audio,
-                                        non_speech_intervals=non_speech_intervals,
-                                        music_intervals=music_intervals,
-                                    )
-                                    render_clean_audio(
-                                        source_audio=src_audio,
-                                        edl_plan=edl,
-                                        output_wav=clean_wav,
-                                        audio_config=profile.audio,
-                                        bg_music_path=bg_music_path,
-                                        preview_mp3_path=preview_mp3,
-                                        settings=self.settings,
-                                    )
-                                    mapped_words, clip_speakers = diarize_clip_words(
-                                        clean_wav,
-                                        mapped_words,
-                                        settings=self.settings,
-                                        episode_speakers=episode_speakers,
-                                        draft_sentences=sentences,
-                                        edl_segments=edl.segments,
-                                    )
-                                    clip.edl = edl
-                                    clip.mapped_words = mapped_words
-                                    clip.speakers_detected = clip_speakers
-                                    self._append_log(
-                                        job,
-                                        f"[{clip.id}] Recorte límite Short aplicado: {total_final_est:.1f}s -> "
-                                        f"{curtain_total_s + edl.edited_duration:.1f}s (máx {max_short_s:.0f}s).",
-                                        log_cb=log_cb,
-                                    )
+                                    if mw.end <= target_body_max and str(mw.word or "").strip().endswith((".", "?", "!")):
+                                        cut_orig_end = _ed_to_orig_t(float(mw.end))
+                                        if cut_orig_end is not None:
+                                            break
+                                if cut_orig_end is None:
+                                    for mw in reversed(mapped_words):
+                                        if mw.end <= target_body_max:
+                                            cut_orig_end = _ed_to_orig_t(float(mw.end))
+                                            if cut_orig_end is not None:
+                                                break
+                                if cut_orig_end is not None:
+                                    trimmed_spans = [
+                                        (sp_s, min(sp_e, cut_orig_end + 0.05))
+                                        for sp_s, sp_e in spans_list
+                                        if sp_s + 1.5 < min(sp_e, cut_orig_end + 0.05)
+                                    ]
+                                    if trimmed_spans:
+                                        spans_list = trimmed_spans
+                                        clip.orig_start = min(s for s, _ in spans_list)
+                                        clip.orig_end = max(e for _, e in spans_list)
+                                        if clip.narrative_spans:
+                                            clip.narrative_spans = [
+                                                sp_obj.model_copy(update={"orig_start": ns, "orig_end": ne})
+                                                for sp_obj, (ns, ne) in zip(clip.narrative_spans, spans_list)
+                                            ]
+                                        edl, mapper, mapped_words = build_edl_for_spans(
+                                            clip.id,
+                                            spans_list,
+                                            words,
+                                            silences,
+                                            profile.audio,
+                                            non_speech_intervals=non_speech_intervals,
+                                            music_intervals=music_intervals,
+                                        )
+                                        render_clean_audio(
+                                            source_audio=src_audio,
+                                            edl_plan=edl,
+                                            output_wav=clean_wav,
+                                            audio_config=profile.audio,
+                                            bg_music_path=bg_music_path,
+                                            preview_mp3_path=preview_mp3,
+                                            settings=self.settings,
+                                        )
+                                        mapped_words, clip_speakers = diarize_clip_words(
+                                            clean_wav,
+                                            mapped_words,
+                                            settings=self.settings,
+                                            episode_speakers=episode_speakers,
+                                            draft_sentences=sentences,
+                                            edl_segments=edl.segments,
+                                        )
+                                        clip.edl = edl
+                                        clip.mapped_words = mapped_words
+                                        clip.speakers_detected = clip_speakers
+                                        clip.truncated_ending = True
+                                        trunc_msg = (
+                                            f"[{clip.id}] ALERTA: Recorte límite Short amputó el cierre "
+                                            f"({total_final_est:.1f}s -> {curtain_total_s + edl.edited_duration:.1f}s, máx {max_short_s:.0f}s)."
+                                        )
+                                        if trunc_msg not in job.warnings:
+                                            job.warnings.append(trunc_msg)
+                                        self._append_log(job, trunc_msg, level="warning", log_cb=log_cb)
 
                     if not clip.original_title and clip.metadata.titles:
                         clip.original_title = clip.metadata.titles[0]
 
+                    with phase3_lock:
+                        glossary_snap = dict(job.episode_glossary)
                     clip.metadata = generate_final_clip_metadata(
                         clip,
                         profile,
-                        job.episode_glossary,
+                        glossary_snap,
                         get_llm(),
                         intro_curtain_text=clip.intro_curtain_text,
+                        editorial_brief=ep_brief_p3,
                     )
                     sync_cost()
+
+                    # Factual Alignment Verification Gate (post Pass 2 + EDL)
+                    factual_res = verify_clip_factual_alignment(clip, profile, job.visual_bible, get_llm())
+                    sync_cost()
+                    clip.standalone_packaging = {
+                        **(clip.standalone_packaging or {}),
+                        "factual_check": factual_res,
+                    }
+                    if not factual_res["aligned"]:
+                        issues_str = "; ".join(factual_res["issues"])
+                        self._append_log(
+                            job,
+                            f"[{clip.id}] Desajuste factual detectado: {issues_str}",
+                            level="warning",
+                            log_cb=log_cb,
+                        )
+                        fix_note = issues_str + (
+                            f" | {factual_res['suggested_fix_focus']}" if factual_res.get("suggested_fix_focus") else ""
+                        )
+                        if not factual_res["intro_accurate"] and clip.intro_curtain_enabled:
+                            with phase3_lock:
+                                intros_snap = list(phase3_used_intros)
+                            script_fix = generate_intro_curtain_script(
+                                clip,
+                                profile,
+                                job.visual_bible or {},
+                                get_llm(),
+                                already_used_intros=intros_snap,
+                                anti_spoiler_note=f"CORRECCIÓN FACTUAL OBLIGATORIA: {fix_note}",
+                                editorial_brief=ep_brief_p3,
+                            )
+                            sync_cost()
+                            clip.intro_curtain_text = script_fix["spoken_hook"]
+                            clip.intro_curtain_banner_text = script_fix.get("visual_context_banner") or script_fix["spoken_hook"]
+                            clip.intro_curtain_phrases = script_fix["phrases"]
+                            clip.intro_curtain_badge = script_fix["badge"]
+                            if clip.intro_curtain_text.strip():
+                                with phase3_lock:
+                                    phase3_used_intros.append(clip.intro_curtain_text.strip())
+                            if eff_pres_p3 == "tts_curtain" and profile.intro_curtain.tts_enabled:
+                                ic_wav = cdir / "intro_curtain.wav"
+                                tts_res, tts_warn = _synthesize_curtain_tts_with_fallback(
+                                    clip.intro_curtain_text,
+                                    ic_wav,
+                                    profile,
+                                    self.settings,
+                                    llm=get_llm(),
+                                )
+                                sync_cost()
+                                if tts_warn:
+                                    self._append_log(job, f"[{clip.id}] {tts_warn}", level="warning", log_cb=log_cb)
+                                clip.intro_curtain_audio_path = tts_res["wav_path"]
+                                clip.intro_curtain_duration_sec = round(
+                                    min(
+                                        float(profile.intro_curtain.max_sec),
+                                        max(float(profile.intro_curtain.min_sec), float(tts_res["duration_sec"]) + 0.25),
+                                    ),
+                                    3,
+                                )
+                                clip.intro_curtain_word_timings = tts_res["word_timings"]
+                            self._append_log(
+                                job,
+                                f"[{clip.id}] Cortinilla IA regenerada por corrección factual: \"{clip.intro_curtain_text}\"",
+                                log_cb=log_cb,
+                            )
+                        if not factual_res["metadata_accurate"] or not factual_res["intro_accurate"]:
+                            with phase3_lock:
+                                glossary_snap = dict(job.episode_glossary)
+                            clip.metadata = generate_final_clip_metadata(
+                                clip,
+                                profile,
+                                glossary_snap,
+                                get_llm(),
+                                intro_curtain_text=clip.intro_curtain_text,
+                                factual_feedback=fix_note,
+                            )
+                            sync_cost()
+                        recheck = verify_clip_factual_alignment(clip, profile, job.visual_bible, get_llm())
+                        sync_cost()
+                        clip.standalone_packaging = {
+                            **(clip.standalone_packaging or {}),
+                            "factual_check": {
+                                **recheck,
+                                "repaired": True,
+                                "initial_issues": factual_res["issues"],
+                            },
+                        }
+
                     if clip.metadata.titles:
                         clip.output_filename = format_output_filename(
                             clip.score,
@@ -2010,6 +3062,20 @@ class JobManager:
                         clip.outro_curtain_audio_path = None
                         clip.outro_curtain_duration_sec = 0.0
 
+                    if (
+                        clip.storyboard is not None
+                        and abs(float(clip.storyboard.duration) - float(edl.edited_duration)) > 0.5
+                    ):
+                        clip.storyboard = None
+                        clip.subtitle_lines = []
+                        clip.ass_path = None
+                        stale_ass = cdir / "subs.ass"
+                        if stale_ass.exists():
+                            try:
+                                stale_ass.unlink()
+                            except OSError:
+                                pass
+
                     clip.clean_wav_path = str(clean_wav)
                     clip.preview_audio_path = str(preview_mp3)
                     self._append_log(
@@ -2020,22 +3086,207 @@ class JobManager:
                         f"cierre={clip.outro_curtain_duration_sec:.1f}s).",
                         log_cb=log_cb,
                     )
-                    self._save_job(job)
+                    with phase3_lock:
+                        self._save_job(job)
+
+                if post_workers > 1 and total_c > 1:
+                    with ThreadPoolExecutor(max_workers=min(post_workers, total_c)) as post_pool:
+                        p3_futs = []
+                        for idx, clip in enumerate(job.clips):
+                            self._check_cancel(cancel_ev)
+                            cdir = jdir / "clips" / clip.id
+                            cdir.mkdir(parents=True, exist_ok=True)
+                            clean_wav = cdir / "clean.wav"
+                            preview_mp3 = cdir / "preview.mp3"
+
+                            if (
+                                clip.edl
+                                and clip.clean_wav_path
+                                and Path(clip.clean_wav_path).exists()
+                                and clip.preview_audio_path
+                                and Path(clip.preview_audio_path).exists()
+                            ):
+                                continue
+
+                            self._set_phase(
+                                job,
+                                "audio_edit",
+                                "running",
+                                (idx / total_c) * 100.0,
+                                f"Pasada 2 + EDL en {clip.id} ({idx + 1}/{total_c})...",
+                                substep=f"Transcribiendo Pasada 2 ({clip.id})",
+                                items_done=idx,
+                                items_total=total_c,
+                            )
+                            with phase3_lock:
+                                self._save_job(job)
+
+                            spans_list = (
+                                [(float(sp.orig_start), float(sp.orig_end)) for sp in clip.narrative_spans]
+                                if clip.narrative_spans
+                                else [(float(clip.orig_start), float(clip.orig_end))]
+                            )
+                            last_p3_save = [0.0]
+
+                            def on_p2_pct(pct_w: float, msg_w: str, _idx: int = idx, _cid: str = clip.id) -> None:
+                                self._check_cancel(cancel_ev)
+                                overall_p3 = ((_idx + (pct_w / 100.0) * 0.85) / max(1, total_c)) * 100.0
+                                self._set_phase(
+                                    job,
+                                    "audio_edit",
+                                    "running",
+                                    overall_p3,
+                                    f"Pasada 2 + EDL en {_cid} ({_idx + 1}/{total_c})...",
+                                    substep=f"[{_cid}] {msg_w}",
+                                    items_done=_idx,
+                                    items_total=total_c,
+                                )
+                                now_m = time.monotonic()
+                                if now_m - last_p3_save[0] >= 3.0:
+                                    last_p3_save[0] = now_m
+                                    try:
+                                        with phase3_lock:
+                                            self._save_job(job)
+                                    except Exception:
+                                        pass
+
+                            total_span_sec = sum(max(0.0, e - s) for s, e in spans_list)
+                            if (job.project_type == "content_creation" or clip.clip_type == "full_content") and total_span_sec > 300.0:
+                                self._append_log(
+                                    job,
+                                    f"[{clip.id}] Audio largo ({total_span_sec / 60.0:.1f} min): reutilizando marcas de palabra de Pasada 1 para acelerar la fase.",
+                                    log_cb=log_cb,
+                                )
+                                words = words_from_draft_sentences(sentences, spans_list)
+                            else:
+                                with whisper_lock:
+                                    words = transcribe_spans_precision(
+                                        src_audio,
+                                        spans_list,
+                                        language=job.detected_language or profile.language or None,
+                                        initial_prompt=proper_nouns_prompt,
+                                        work_dir=cdir,
+                                        settings=self.settings,
+                                        reference_sentences=sentences,
+                                        progress_cb=on_p2_pct,
+                                        cpu_threads_override=budget["whisper_threads"],
+                                    )
+                            p3_futs.append(
+                                post_pool.submit(_finish_clip_phase3, idx, clip, words, cdir, clean_wav, preview_mp3, spans_list)
+                            )
+                        for fut in as_completed(p3_futs):
+                            fut.result()
+                else:
+                    for idx, clip in enumerate(job.clips):
+                        self._check_cancel(cancel_ev)
+                        cdir = jdir / "clips" / clip.id
+                        cdir.mkdir(parents=True, exist_ok=True)
+                        clean_wav = cdir / "clean.wav"
+                        preview_mp3 = cdir / "preview.mp3"
+
+                        if (
+                            clip.edl
+                            and clip.clean_wav_path
+                            and Path(clip.clean_wav_path).exists()
+                            and clip.preview_audio_path
+                            and Path(clip.preview_audio_path).exists()
+                        ):
+                            continue
+
+                        self._set_phase(
+                            job,
+                            "audio_edit",
+                            "running",
+                            (idx / total_c) * 100.0,
+                            f"Pasada 2 + EDL en {clip.id} ({idx + 1}/{total_c})...",
+                            substep=f"Transcribiendo Pasada 2 ({clip.id})",
+                            items_done=idx,
+                            items_total=total_c,
+                        )
+                        self._save_job(job)
+
+                        spans_list = (
+                            [(float(sp.orig_start), float(sp.orig_end)) for sp in clip.narrative_spans]
+                            if clip.narrative_spans
+                            else [(float(clip.orig_start), float(clip.orig_end))]
+                        )
+                        last_p3_save = [0.0]
+
+                        def on_p2_pct(pct_w: float, msg_w: str, _idx: int = idx, _cid: str = clip.id) -> None:
+                            self._check_cancel(cancel_ev)
+                            overall_p3 = ((_idx + (pct_w / 100.0) * 0.85) / max(1, total_c)) * 100.0
+                            self._set_phase(
+                                job,
+                                "audio_edit",
+                                "running",
+                                overall_p3,
+                                f"Pasada 2 + EDL en {_cid} ({_idx + 1}/{total_c})...",
+                                substep=f"[{_cid}] {msg_w}",
+                                items_done=_idx,
+                                items_total=total_c,
+                            )
+                            now_m = time.monotonic()
+                            if now_m - last_p3_save[0] >= 3.0:
+                                last_p3_save[0] = now_m
+                                try:
+                                    self._save_job(job)
+                                except Exception:
+                                    pass
+
+                        total_span_sec = sum(max(0.0, e - s) for s, e in spans_list)
+                        if (job.project_type == "content_creation" or clip.clip_type == "full_content") and total_span_sec > 300.0:
+                            self._append_log(
+                                job,
+                                f"[{clip.id}] Audio largo ({total_span_sec / 60.0:.1f} min): reutilizando marcas de palabra de Pasada 1 para acelerar la fase.",
+                                log_cb=log_cb,
+                            )
+                            words = words_from_draft_sentences(sentences, spans_list)
+                        else:
+                            with whisper_lock:
+                                words = transcribe_spans_precision(
+                                    src_audio,
+                                    spans_list,
+                                    language=job.detected_language or profile.language or None,
+                                    initial_prompt=proper_nouns_prompt,
+                                    work_dir=cdir,
+                                    settings=self.settings,
+                                    reference_sentences=sentences,
+                                    progress_cb=on_p2_pct,
+                                    cpu_threads_override=budget["whisper_threads"],
+                                )
+                        _finish_clip_phase3(idx, clip, words, cdir, clean_wav, preview_mp3, spans_list)
 
                 unload_whisper_models()
                 self._set_phase(job, "audio_edit", "completed", 100.0, "EDL y audios limpios listos")
                 self._save_job(job)
 
             # ------------------------------------------------------------------
-            # PHASE 4: Visual Direction + Stock Fetch/Cache + ASS Subtitles
+            # PHASE 4: Visual Direction + Stock / My Folder / Manual Slots + ASS Subtitles
             # ------------------------------------------------------------------
             self._check_cancel(cancel_ev)
+            eff_img_source: ImageSourceMode = (
+                job.image_source_mode
+                if job.image_source_mode in ("stock_auto", "my_folder", "manual")
+                else profile.image_source_mode
+            )
+            eff_photos_folder = job.photos_folder_path or profile.photos_folder_path
+            eff_render_policy: RenderPolicy = (
+                "pause_for_review"
+                if eff_img_source == "manual"
+                else (job.render_policy or profile.render_policy or "autopilot")
+            )
+
             p4 = next(ph for ph in job.phases if ph.phase == "visual_direction")
-            if p4.status != "completed":
+            if p4.status != "completed" or any(
+                c.storyboard is None
+                or not (c.ass_path and Path(c.ass_path).exists())
+                or (c.edl and abs(float(c.storyboard.duration) - float(c.edl.edited_duration)) > 0.5)
+                for c in job.clips
+            ):
                 self._set_phase(job, "visual_direction", "running", 2.0, "Generando storyboard y subtítulos...")
                 self._save_job(job)
 
-                fetcher = StockFetcher(self.settings)
+                fetcher = StockFetcher(self.settings, episode_scope=draft_cache_key)
                 font_path = self.store.resolve_font_path(profile.id, profile.subtitles.font_file)
                 total_c = len(job.clips)
                 active_provs = list(
@@ -2045,11 +3296,85 @@ class JobManager:
                 )
 
                 episode_used_ids: set[str] = set()
+                episode_photo_use_counts: dict[str, int] = {}
+                photo_counts_lock = threading.Lock()
                 for c_prev in job.clips:
                     if c_prev.storyboard:
                         for s_prev in c_prev.storyboard.shots:
                             if s_prev.stock_asset_id:
                                 episode_used_ids.add(s_prev.stock_asset_id)
+
+                # Pre-generate missing storyboards concurrently across clips
+                pending_sb_clips = [c for c in job.clips if c.storyboard is None]
+                pregen_storyboards: dict[str, Any] = {}
+                if pending_sb_clips:
+                    sb_workers = min(max(1, int(budget["llm_workers"])), len(pending_sb_clips))
+                    if eff_img_source == "my_folder":
+                        sb_workers = 1
+                    ep_brief_p4 = resolve_editorial_brief(
+                        profile,
+                        user_focus_prompt=job.user_focus_prompt,
+                        content_focus_preset=job.content_focus_preset,
+                        focus_strictness=job.focus_strictness,
+                    )
+
+                    def _gen_sb(c_obj: ClipCandidate) -> tuple[str, Any]:
+                        self._check_cancel(cancel_ev)
+                        if eff_img_source == "manual":
+                            sb_res = build_manual_storyboard(
+                                c_obj,
+                                profile,
+                                get_llm(),
+                                visual_bible=job.visual_bible,
+                            )
+                        elif eff_img_source == "my_folder":
+                            with photo_counts_lock:
+                                sb_res = build_my_folder_storyboard(
+                                    c_obj,
+                                    profile,
+                                    job.episode_images,
+                                    eff_photos_folder,
+                                    self.settings.base_dir,
+                                    get_llm(),
+                                    visual_bible=job.visual_bible,
+                                    store=self.store,
+                                    episode_images_dir=ep_images_dir,
+                                    episode_use_counts=episode_photo_use_counts,
+                                    episode_glossary=job.episode_glossary,
+                                    processing_dir=self.settings.processing_dir,
+                                )
+                        else:
+                            sb_res = generate_storyboard(
+                                c_obj,
+                                profile,
+                                job.episode_images,
+                                get_llm(),
+                                visual_bible=job.visual_bible,
+                                allowed_providers=active_provs,
+                                editorial_brief=ep_brief_p4,
+                            )
+                        return c_obj.id, sb_res
+
+                    if sb_workers > 1 and len(pending_sb_clips) > 1:
+                        self._set_phase(
+                            job,
+                            "visual_direction",
+                            "running",
+                            5.0,
+                            f"Generando storyboards en paralelo ({len(pending_sb_clips)} clips, {sb_workers} hilos)...",
+                        )
+                        self._save_job(job)
+                        with ThreadPoolExecutor(max_workers=sb_workers) as sb_pool:
+                            sb_futs = [sb_pool.submit(_gen_sb, c_obj) for c_obj in pending_sb_clips]
+                            for fut in as_completed(sb_futs):
+                                cid_r, sb_res = fut.result()
+                                pregen_storyboards[cid_r] = sb_res
+                                sync_cost()
+                    else:
+                        for c_obj in pending_sb_clips:
+                            cid_r, sb_res = _gen_sb(c_obj)
+                            pregen_storyboards[cid_r] = sb_res
+                            sync_cost()
 
                 for idx, clip in enumerate(job.clips):
                     self._check_cancel(cancel_ev)
@@ -2062,22 +3387,49 @@ class JobManager:
                             job,
                             "visual_direction",
                             "running",
-                            (idx / total_c) * 100.0,
-                            f"Storyboard IA y stock verificado para {clip.id} ({idx + 1}/{total_c})...",
+                            (idx / max(1, total_c)) * 100.0,
+                            f"Storyboard e imágenes para {clip.id} ({idx + 1}/{total_c})...",
                         )
                         self._save_job(job)
-                        sb = generate_storyboard(
-                            clip,
-                            profile,
-                            job.episode_images,
-                            get_llm(),
-                            visual_bible=job.visual_bible,
-                            allowed_providers=active_provs,
-                        )
+                        sb = pregen_storyboards.get(clip.id)
+                        if sb is None:
+                            if eff_img_source == "manual":
+                                sb = build_manual_storyboard(clip, profile, get_llm(), visual_bible=job.visual_bible)
+                            elif eff_img_source == "my_folder":
+                                sb = build_my_folder_storyboard(
+                                    clip,
+                                    profile,
+                                    job.episode_images,
+                                    eff_photos_folder,
+                                    self.settings.base_dir,
+                                    get_llm(),
+                                    visual_bible=job.visual_bible,
+                                    store=self.store,
+                                    episode_images_dir=ep_images_dir,
+                                    episode_use_counts=episode_photo_use_counts,
+                                    episode_glossary=job.episode_glossary,
+                                    processing_dir=self.settings.processing_dir,
+                                )
+                            else:
+                                ep_brief_p4_seq = resolve_editorial_brief(
+                                    profile,
+                                    user_focus_prompt=job.user_focus_prompt,
+                                    content_focus_preset=job.content_focus_preset,
+                                    focus_strictness=job.focus_strictness,
+                                )
+                                sb = generate_storyboard(
+                                    clip,
+                                    profile,
+                                    job.episode_images,
+                                    get_llm(),
+                                    visual_bible=job.visual_bible,
+                                    allowed_providers=active_provs,
+                                    editorial_brief=ep_brief_p4_seq,
+                                )
                         sync_cost()
                         self._append_log(
                             job,
-                            f"[{clip.id}] Storyboard generado: {len(sb.shots)} planos visuales ({sb.duration:.1f}s).",
+                            f"[{clip.id}] Storyboard ({eff_img_source}): {len(sb.shots)} planos visuales ({sb.duration:.1f}s).",
                             log_cb=log_cb,
                         )
 
@@ -2088,14 +3440,18 @@ class JobManager:
                         pending_stock: list[tuple[int, Any, str, bool]] = []
                         for sh_idx, sh in enumerate(sb.shots, start=1):
                             self._check_cancel(cancel_ev)
+                            if not sh.spoken_text:
+                                sh.spoken_text = _extract_spoken_context_for_shot(
+                                    clip.mapped_words, sh.start, sh.end, sh.reason or clip.summary or ""
+                                )[:320]
                             if sh.source_type == "custom_image":
                                 clip.visual_credits_audit.append(
                                     {
                                         "shot_id": sh.id,
-                                        "asset_id": sh.custom_image_id or "custom",
+                                        "asset_id": sh.custom_image_id or sh.custom_image_filename or "custom",
                                         "provider": "custom_images",
                                         "source": "custom_images",
-                                        "title": sh.custom_image_filename or "Imagen propia del perfil/episodio",
+                                        "title": sh.custom_image_filename or "Imagen propia del proyecto",
                                         "author": profile.podcast_name,
                                         "license": "Recurso Propio del Usuario (Uso Libre)",
                                         "license_name": "Recurso Propio del Usuario (Uso Libre)",
@@ -2103,11 +3459,11 @@ class JobManager:
                                         "source_url": "",
                                         "verified_public_domain": True,
                                         "requires_license_warning": False,
-                                        "license_summary": "Imagen propia subida o generada en pre-producción por el propietario del podcast.",
+                                        "license_summary": "Imagen propia subida o enlazada desde la carpeta del usuario.",
                                         "verified_at": datetime.now(timezone.utc).isoformat(),
                                     }
                                 )
-                            elif sh.source_type in ("stock_video", "stock_photo", "archive_media"):
+                            elif eff_img_source in ("stock_auto", "my_folder") and sh.source_type in ("stock_video", "stock_photo", "archive_media"):
                                 pref = (
                                     "archive_media"
                                     if sh.source_type == "archive_media"
@@ -2139,12 +3495,15 @@ class JobManager:
                                 enable_vlm=profile.visual.enable_vlm_stock_check,
                                 allow_archive=arch_ok,
                                 allowed_providers=active_provs,
+                                episode_scope=draft_cache_key,
+                                contextual_broll_query=getattr(sh_obj, "contextual_broll_query", "") or "",
                             )
                             return sh_i, sh_obj, hit_res
 
                         done_shots = total_shots - len(pending_stock)
                         if pending_stock:
-                            with ThreadPoolExecutor(max_workers=2) as pool:
+                            stock_pool_n = min(max(1, int(budget["stock_workers"])), len(pending_stock))
+                            with ThreadPoolExecutor(max_workers=stock_pool_n) as pool:
                                 fut_map = {pool.submit(_fetch_one_shot, it): it for it in pending_stock}
                                 for fut in as_completed(fut_map):
                                     self._check_cancel(cancel_ev)
@@ -2154,7 +3513,6 @@ class JobManager:
                                         asset_id, lpath, actual_t, audit_info = hit
                                         with used_lock:
                                             if asset_id in episode_used_ids:
-                                                # Rare collision across concurrent shots: re-fetch sequentially with updated set
                                                 it_orig = fut_map[fut]
                                                 retry_hit = fetcher.fetch_verified_asset(
                                                     query=sh.stock_query,
@@ -2168,6 +3526,8 @@ class JobManager:
                                                     enable_vlm=profile.visual.enable_vlm_stock_check,
                                                     allow_archive=it_orig[3],
                                                     allowed_providers=active_provs,
+                                                    episode_scope=draft_cache_key,
+                                                    contextual_broll_query=getattr(sh, "contextual_broll_query", "") or "",
                                                 )
                                                 if retry_hit:
                                                     asset_id, lpath, actual_t, audit_info = retry_hit
@@ -2182,9 +3542,17 @@ class JobManager:
                                             sh.source_type = "stock_photo"
                                         else:
                                             sh.source_type = "stock_video"
+                                        prov_name = (audit_info or {}).get("provider", actual_t)
+                                        q_toks = {t for t in str(sh.stock_query or "").lower().split() if len(t) >= 3}
+                                        title_low = str((audit_info or {}).get("title") or "").lower()
+                                        if q_toks and any(t in title_low for t in q_toks):
+                                            sh.review_status = "green"
+                                            sh.review_note = f"Stock con coincidencia alta ({prov_name})"
+                                        else:
+                                            sh.review_status = "yellow"
+                                            sh.review_note = f"Sugerencia automática ({prov_name}) — revisar coincidencia"
                                         if audit_info:
                                             clip.visual_credits_audit.append({"shot_id": sh.id, **audit_info})
-                                        prov_name = (audit_info or {}).get("provider", actual_t)
                                         self._append_log(
                                             job,
                                             f"[{clip.id}] Plano {sh_idx}/{total_shots} ({sh.source_type}): \"{sh.stock_query}\" "
@@ -2192,6 +3560,13 @@ class JobManager:
                                             log_cb=log_cb,
                                         )
                                     else:
+                                        if eff_render_policy == "pause_for_review" or not job.auto_mode:
+                                            sh.source_type = "manual_empty"
+                                            sh.review_status = "red"
+                                            sh.review_note = f"Sin resultado de stock para «{sh.stock_query}»"
+                                        else:
+                                            sh.review_status = "yellow"
+                                            sh.review_note = f"Respaldo visual automático para «{sh.stock_query}»"
                                         self._append_log(
                                             job,
                                             f"[{clip.id}] Plano {sh_idx}/{total_shots}: sin coincidencia para \"{sh.stock_query}\" (respaldo visual).",
@@ -2245,7 +3620,7 @@ class JobManager:
                             output_ass_path=ass_path,
                             aspect=clip.aspect_ratio,
                             style_cfg=profile.subtitles,
-                            is_short=clip.clip_type.startswith("short"),
+                            is_short=(clip.clip_type.startswith("short") or clip.aspect_ratio == "9:16"),
                             font_path=font_path,
                             skip_before_sec=skip_sec,
                             speaker_color_map=clip.speaker_color_map,
@@ -2255,15 +3630,28 @@ class JobManager:
                     self._save_job(job)
 
                 self._set_phase(job, "visual_direction", "completed", 100.0, "Storyboard y subtítulos listos")
-                self._append_log(job, "Fase 4 completada: storyboards, caché stock verificado y subtítulos ASS generados.", log_cb=log_cb)
+                self._append_log(job, "Fase 4 completada: storyboards, imágenes y subtítulos ASS generados.", log_cb=log_cb)
                 self._save_job(job)
 
-            # Pause here if Review Mode is active
-            if not job.auto_mode:
+            # Pause here if Review Mode / Pause for review / Missing red shots
+            has_red_shots = any(
+                (sh.source_type == "manual_empty" or sh.review_status == "red")
+                for c in job.clips
+                if c.enabled and c.storyboard
+                for sh in c.storyboard.shots
+            )
+            if not job.auto_mode or job.render_policy == "pause_for_review" or has_red_shots:
                 job.status = "awaiting_review"
+                red_cnt = sum(
+                    1
+                    for c in job.clips
+                    if c.enabled and c.storyboard
+                    for sh in c.storyboard.shots
+                    if sh.source_type == "manual_empty" or sh.review_status == "red"
+                )
                 self._append_log(
                     job,
-                    "Pausa en modo Revisión: revisa los clips, imágenes o subtítulos y pulsa 'Aprobar y Renderizar'.",
+                    f"Enviado a Bandeja de Revisión ({red_cnt} huecos rojos pendientes).",
                     log_cb=log_cb,
                 )
                 self._save_job(job)
@@ -2293,11 +3681,12 @@ class JobManager:
             self._append_log(job, f"Fase 5 iniciada: renderizando {len(enabled_clips)} vídeos en {out_folder}.", log_cb=log_cb)
             self._save_job(job)
 
+            render_tasks: list[tuple[int, ClipCandidate, Path, Path, Path, Path]] = []
+            per_clip_pct: dict[str, float] = {}
             for idx, clip in enumerate(enabled_clips):
-                self._check_cancel(cancel_ev)
                 if clip.render_completed and clip.rendered_video_path and Path(clip.rendered_video_path).exists():
+                    per_clip_pct[clip.id] = 100.0
                     continue
-
                 fname = clip.output_filename or format_output_filename(
                     clip.score,
                     clip.clip_type,
@@ -2312,29 +3701,49 @@ class JobManager:
                 thumb_jpg = out_mp4.with_suffix(".jpg")
                 meta_json = out_mp4.with_suffix(".json")
                 lic_txt = out_mp4.with_suffix(".licencias.txt")
+                per_clip_pct[clip.id] = 0.0
+                render_tasks.append((idx, clip, out_mp4, thumb_jpg, meta_json, lic_txt))
+
+            render_lock = threading.Lock()
+            render_clip_workers = min(
+                max(1, int(budget["render_clip_workers"])),
+                max(1, len(render_tasks)),
+            )
+
+            def _render_clip_task(task: tuple[int, ClipCandidate, Path, Path, Path, Path]) -> None:
+                idx, clip, out_mp4, thumb_jpg, meta_json, lic_txt = task
+                self._check_cancel(cancel_ev)
                 self._append_log(
                     job,
-                    f"[{idx + 1}/{len(enabled_clips)}] Renderizando MP4 final: {fname}...",
+                    f"[{idx + 1}/{len(enabled_clips)}] Renderizando MP4 final: {out_mp4.name}...",
                     log_cb=log_cb,
                 )
 
                 def on_render_pct(pct: float, msg: str) -> None:
                     self._check_cancel(cancel_ev)
-                    overall_r = ((idx + pct / 100.0) / max(1, len(enabled_clips))) * 100.0
-                    self._set_phase(
-                        job,
-                        "rendering",
-                        "running",
-                        overall_r,
-                        f"[{idx + 1}/{len(enabled_clips)}] {msg}",
-                        substep=f"[{clip.id}] {msg}",
-                        items_done=idx,
-                        items_total=len(enabled_clips),
-                    )
+                    with render_lock:
+                        per_clip_pct[clip.id] = float(pct)
+                        overall_r = sum(per_clip_pct.values()) / max(1, len(enabled_clips))
+                        done_clips = sum(1 for c_done in enabled_clips if c_done.render_completed)
+                        self._set_phase(
+                            job,
+                            "rendering",
+                            "running",
+                            overall_r,
+                            f"[{done_clips}/{len(enabled_clips)}] {msg}",
+                            substep=f"[{clip.id}] {msg}",
+                            items_done=done_clips,
+                            items_total=len(enabled_clips),
+                        )
                     with self._save_lock:
                         payload = self._sse_state_payload(job)
                     self._notify_subscribers(job.job_id, payload)
 
+                eff_subs = (
+                    job.subtitles_enabled
+                    if job.subtitles_enabled is not None
+                    else bool(getattr(profile.subtitles, "enabled", True))
+                )
                 render_final_video(
                     clip=clip,
                     profile=profile,
@@ -2347,36 +3756,49 @@ class JobManager:
                     settings=self.settings,
                     llm=get_llm(),
                     visual_hook_style_override=job.visual_hook_style,
+                    render_shot_workers=budget["render_shot_workers"],
+                    burn_subtitles=eff_subs,
                 )
-                sync_cost()
-                clip.rendered_video_path = str(out_mp4)
-                clip.thumbnail_path = str(thumb_jpg)
-                clip.render_completed = True
+                with render_lock:
+                    sync_cost()
+                    clip.rendered_video_path = str(out_mp4)
+                    clip.thumbnail_path = str(thumb_jpg)
+                    clip.render_completed = True
+                    clip.burned_subtitles = bool(eff_subs)
+                    per_clip_pct[clip.id] = 100.0
 
-                _, out_lic_warns = write_clip_license_manifest(
-                    dest_path=lic_txt,
-                    clip_id=clip.id,
-                    episode_name=job.episode_name,
-                    visual_credits_audit=clip.visual_credits_audit,
-                )
-                clip.license_manifest_path = str(lic_txt)
-                for lw in out_lic_warns:
-                    if lw not in clip.license_warnings:
-                        clip.license_warnings.append(lw)
-                    if lw not in job.license_warnings:
-                        job.license_warnings.append(lw)
+                    _, out_lic_warns = write_clip_license_manifest(
+                        dest_path=lic_txt,
+                        clip_id=clip.id,
+                        episode_name=job.episode_name,
+                        visual_credits_audit=clip.visual_credits_audit,
+                    )
+                    clip.license_manifest_path = str(lic_txt)
+                    for lw in out_lic_warns:
+                        if lw not in clip.license_warnings:
+                            clip.license_warnings.append(lw)
+                        if lw not in job.license_warnings:
+                            job.license_warnings.append(lw)
 
                 rendered_dur = get_audio_duration(out_mp4, self.settings) if out_mp4.exists() else (
                     clip.edl.edited_duration if clip.edl else 0.0
                 )
+                pre_dur = 0.0
+                if (job.project_type == "content_creation" or clip.clip_type == "full_content") and clip.content_hook and clip.content_hook.enabled:
+                    pre_dur = float(clip.content_hook.audio_duration_sec or 0.0)
+                elif clip.intro_curtain_enabled and clip.intro_curtain_presentation != "visual_banner_no_voice":
+                    pre_dur = float(clip.intro_curtain_duration_sec or 0.0)
                 sidecar = {
                     "job_id": job.job_id,
                     "clip_id": clip.id,
                     "profile_id": job.profile_id,
+                    "project_type": job.project_type,
                     "episode_name": job.episode_name,
                     "clip_type": clip.clip_type,
                     "aspect_ratio": clip.aspect_ratio,
                     "score": clip.score,
+                    "burned_subtitles": bool(eff_subs),
+                    "pre_block_duration_sec": round(pre_dur, 3),
                     "narrative_archetype": clip.narrative_archetype,
                     "speakers_detected": clip.speakers_detected,
                     "speaker_color_map": clip.speaker_color_map,
@@ -2384,9 +3806,15 @@ class JobManager:
                     "visual_hook_end_sec": clip.visual_hook_end_sec,
                     "visual_hook_spoken_text": clip.visual_hook_spoken_text,
                     "intro_curtain_enabled": bool(clip.intro_curtain_enabled),
+                    "intro_curtain_presentation": clip.intro_curtain_presentation,
                     "intro_curtain_text": clip.intro_curtain_text,
+                    "intro_curtain_banner_text": clip.intro_curtain_banner_text,
                     "intro_curtain_phrases": clip.intro_curtain_phrases,
                     "intro_curtain_duration_sec": clip.intro_curtain_duration_sec,
+                    "truncated_ending": bool(clip.truncated_ending),
+                    "diarization_confidence": clip.diarization_confidence,
+                    "content_focus_preset": job.content_focus_preset or profile.content_focus_preset,
+                    "user_focus_prompt": job.user_focus_prompt or profile.user_focus_prompt,
                     "outro_curtain_enabled": bool(clip.outro_curtain_enabled),
                     "outro_curtain_duration_sec": clip.outro_curtain_duration_sec,
                     "outro_curtain_audio_mode": profile.outro_curtain.audio_mode if clip.outro_curtain_enabled else None,
@@ -2408,11 +3836,39 @@ class JobManager:
                     f"Renderizado completado: {out_mp4.name} ({rendered_dur:.1f}s)",
                     log_cb=log_cb,
                 )
-                self._save_job(job)
+                with render_lock:
+                    self._save_job(job)
+
+            if render_clip_workers > 1 and len(render_tasks) > 1:
+                with ThreadPoolExecutor(max_workers=render_clip_workers) as r_pool:
+                    r_futs = [r_pool.submit(_render_clip_task, t) for t in render_tasks]
+                    for fut in as_completed(r_futs):
+                        fut.result()
+            else:
+                for t in render_tasks:
+                    _render_clip_task(t)
 
             self._set_phase(job, "rendering", "completed", 100.0, f"{len(enabled_clips)} vídeos exportados")
             job.status = "completed"
             job.overall_progress_pct = 100.0
+
+            # Move processed source audio if profile has watch_processed_folder configured
+            if profile.watch_processed_folder and profile.watch_folder:
+                try:
+                    w_dir = Path(profile.watch_folder).resolve()
+                    dest_dir = Path(profile.watch_processed_folder).expanduser()
+                    if not dest_dir.is_absolute():
+                        dest_dir = (self.settings.base_dir / dest_dir).resolve()
+                    if src_audio.exists() and src_audio.resolve().is_relative_to(w_dir):
+                        dest_dir.mkdir(parents=True, exist_ok=True)
+                        target_move = dest_dir / src_audio.name
+                        if target_move.exists():
+                            target_move = dest_dir / f"{src_audio.stem}_{job.job_id[-6:]}{src_audio.suffix}"
+                        shutil.move(str(src_audio), str(target_move))
+                        self._append_log(job, f"Audio original movido a carpeta de procesados: {target_move}", log_cb=log_cb)
+                except Exception as move_exc:
+                    self._append_log(job, f"No se pudo mover el audio a procesados: {move_exc}", level="warning", log_cb=log_cb)
+
             self._append_log(
                 job,
                 f"¡Producción finalizada! Archivos en: {out_folder} | Coste total OpenRouter: ${job.cost.cost_usd:.4f} (~{job.cost.cost_eur:.4f} EUR)",
@@ -2423,9 +3879,14 @@ class JobManager:
         except JobCancelledError:
             with self._lock:
                 is_current = run_id is None or self._active_run_ids.get(job_id) == run_id
+                was_paused = bool(self._pause_flags.get(job_id) and self._pause_flags[job_id].is_set())
             if is_current:
-                job.status = "cancelled"
-                self._append_log(job, "Ejecución detenida por cancelación.", level="warning", log_cb=log_cb)
+                if was_paused:
+                    job.status = "paused"
+                    self._append_log(job, "Ejecución pausada. Progreso guardado hasta el último checkpoint.", level="warning", log_cb=log_cb)
+                else:
+                    job.status = "cancelled"
+                    self._append_log(job, "Ejecución detenida por cancelación.", level="warning", log_cb=log_cb)
                 self._save_job(job)
         except Exception as exc:
             with self._lock:
@@ -2455,3 +3916,5 @@ class JobManager:
                     self._active_threads.pop(job_id, None)
                     self._active_run_ids.pop(job_id, None)
                     self._cancel_flags.pop(job_id, None)
+                    self._running_meta.pop(job_id, None)
+            self._dispatch_next_queued()

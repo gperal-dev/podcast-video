@@ -181,13 +181,24 @@ class OpenRouterClient:
             self._cancel_check()
 
     @staticmethod
-    def _reasoning_params_for_model(model: str, max_tokens: int) -> tuple[int, Optional[dict[str, Any]]]:
+    def _reasoning_params_for_model(
+        model: str,
+        max_tokens: int,
+        reasoning_budget: Optional[int] = None,
+    ) -> tuple[int, Optional[dict[str, Any]]]:
         """Keep reasoning tokens bounded so mandatory-reasoning models never starve JSON output."""
         low = (model or "").lower()
         if any(tag in low for tag in ("gemini-2.5-pro", "gemini-3", "deepseek-r1", "/o1", "/o3", "/o4")):
-            budget = min(768, max(256, max_tokens // 3))
+            budget = (
+                max(128, min(2048, int(reasoning_budget)))
+                if reasoning_budget is not None and reasoning_budget > 0
+                else min(768, max(256, max_tokens // 3))
+            )
             return max_tokens + budget, {"reasoning": {"max_tokens": budget}}
-        if "gemini-2.5-flash" in low and "lite" not in low and "image" not in low:
+        if "gemini-2.5-flash" in low and "image" not in low:
+            if reasoning_budget is not None and reasoning_budget > 0:
+                budget = min(1024, int(reasoning_budget))
+                return max_tokens + budget, {"reasoning": {"max_tokens": budget}}
             return max_tokens, {"reasoning": {"max_tokens": 0}}
         return max_tokens, None
 
@@ -263,13 +274,13 @@ class OpenRouterClient:
 
     def _candidate_models(
         self,
-        role: Literal["fast", "editorial", "editorial_strong"],
+        role: Literal["fast", "editorial", "editorial_strong", "auditor"],
         vision: bool = False,
     ) -> list[str]:
         if vision:
             if role == "fast":
                 primary = self.settings.openrouter_model_fast
-            elif role == "editorial_strong":
+            elif role in ("editorial_strong", "auditor"):
                 primary = self.settings.openrouter_model_editorial_strong
             else:
                 primary = self.settings.openrouter_model_editorial
@@ -288,7 +299,7 @@ class OpenRouterClient:
         if role == "fast":
             primary = self.settings.openrouter_model_fast
             fallbacks = FAST_MODEL_FALLBACKS
-        elif role == "editorial_strong":
+        elif role in ("editorial_strong", "auditor"):
             primary = self.settings.openrouter_model_editorial_strong
             fallbacks = EDITORIAL_STRONG_MODEL_FALLBACKS
         else:
@@ -315,13 +326,16 @@ class OpenRouterClient:
         max_tokens: int,
         role: str = "",
         stage: str = "",
+        reasoning_budget: Optional[int] = None,
     ) -> dict[str, Any]:
         self._raise_if_cancelled()
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
         ]
-        eff_max_tokens, extra_body = self._reasoning_params_for_model(model, max_tokens)
+        eff_max_tokens, extra_body = self._reasoning_params_for_model(
+            model, max_tokens, reasoning_budget=reasoning_budget
+        )
 
         last_exc: Optional[Exception] = None
         use_reasoning_cfg = extra_body is not None
@@ -411,7 +425,7 @@ class OpenRouterClient:
 
     def _execute_with_fallback(
         self,
-        role: Literal["fast", "editorial", "editorial_strong"],
+        role: Literal["fast", "editorial", "editorial_strong", "auditor"],
         system_prompt: str,
         user_content: Any,
         temperature: float,
@@ -419,6 +433,7 @@ class OpenRouterClient:
         err_prefix: str,
         vision: bool = False,
         stage: str = "",
+        reasoning_budget: Optional[int] = None,
     ) -> dict[str, Any]:
         models = self._candidate_models(role, vision=vision)
         last_error: Optional[Exception] = None
@@ -433,6 +448,7 @@ class OpenRouterClient:
                     max_tokens=max_tokens,
                     role=role,
                     stage=stage,
+                    reasoning_budget=reasoning_budget,
                 )
             except Exception as exc:
                 self._raise_if_cancelled()
@@ -467,12 +483,13 @@ class OpenRouterClient:
 
     def chat_json(
         self,
-        role: Literal["fast", "editorial", "editorial_strong"],
+        role: Literal["fast", "editorial", "editorial_strong", "auditor"],
         system_prompt: str,
         user_prompt: str,
         temperature: float = 0.2,
         max_tokens: int = 4096,
         stage: str = "",
+        reasoning_budget: Optional[int] = None,
     ) -> dict[str, Any]:
         """Execute a strict-JSON chat completion with model fallback on unavailability."""
         return self._execute_with_fallback(
@@ -484,11 +501,12 @@ class OpenRouterClient:
             err_prefix="Todos los modelos fallaron para rol",
             vision=False,
             stage=stage,
+            reasoning_budget=reasoning_budget,
         )
 
     def chat_vision_json(
         self,
-        role: Literal["fast", "editorial", "editorial_strong"],
+        role: Literal["fast", "editorial", "editorial_strong", "auditor"],
         system_prompt: str,
         user_text: str,
         image_jpegs: list[bytes],

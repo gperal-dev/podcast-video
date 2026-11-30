@@ -14,10 +14,11 @@ from backend.config import Settings, get_settings, update_env_key
 
 
 FAST_MODEL_FALLBACKS = [
-    "google/gemini-2.5-flash-lite",
     "google/gemini-2.5-flash",
-    "openai/gpt-4.1-nano",
+    "google/gemini-2.5-flash-lite",
+    "openai/gpt-4.1-mini",
     "openai/gpt-4o-mini",
+    "deepseek/deepseek-v3.2",
 ]
 
 EDITORIAL_MODEL_FALLBACKS = [

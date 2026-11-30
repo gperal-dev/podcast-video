@@ -659,8 +659,14 @@ def build_edl_for_spans(
             kept_with_origin.append((ks, ke, sp_idx, pmus))
 
     cf_cut = max(0.005, float(audio_config.crossfade_ms) / 1000.0)
-    cf_stitch = max(cf_cut, 0.045)  # smoother crossfade when joining distinct narrative spans
+    cf_stitch = max(cf_cut, 0.055)  # smoother equal-power crossfade when joining distinct narrative spans
     cf_music = max(cf_cut, 0.13)    # equal-power crossfade when extirpating background music
+    raw_kept_dur = sum(max(0.0, seg_e - seg_s) for seg_s, seg_e, _, _ in kept_with_origin)
+    # Must match render_clean_audio's fast-concat threshold: when fast concat is used,
+    # segments are joined end-to-end with 12ms micro-fades and ZERO temporal overlap.
+    # Setting crossfade_in_sec=0.0 prevents cumulative audio/subtitle/video drift.
+    will_use_fast_concat = len(kept_with_origin) > 20 or raw_kept_dur > 300.0
+
     segments: list[EDLSegment] = []
     out_cursor = 0.0
     prev_sp_idx = -1
@@ -671,6 +677,11 @@ def build_edl_for_spans(
             cf = 0.0
             curve: str = "tri"
             out_s = 0.0
+        elif will_use_fast_concat:
+            prev_seg = segments[-1]
+            cf = 0.0
+            curve = "tri"
+            out_s = prev_seg.out_end
         else:
             prev_seg = segments[-1]
             prev_dur = prev_seg.out_end - prev_seg.out_start
@@ -799,23 +810,43 @@ def render_clean_audio(
     if not segments:
         raise ValueError("EDLPlan no contiene segmentos para renderizar.")
 
+    use_fast_concat = len(segments) > 20 or float(edl_plan.edited_duration) > 300.0
     filter_lines: list[str] = []
     for seg in segments:
         seg_dur = max(0.05, float(seg.orig_end) - float(seg.orig_start))
-        edge_fade_in = "afade=t=in:st=0:d=0.012," if (seg.index == 0 or seg.crossfade_in_sec <= 0.0) and seg_dur >= 0.06 else ""
+        edge_fade_in = (
+            "afade=t=in:st=0:d=0.012,"
+            if (use_fast_concat or seg.index == 0 or seg.crossfade_in_sec <= 0.0) and seg_dur >= 0.06
+            else ""
+        )
+        edge_fade_out = (
+            f"afade=t=out:st={max(0.0, seg_dur - 0.012):.4f}:d=0.012,"
+            if use_fast_concat and seg_dur >= 0.08
+            else ""
+        )
         filter_lines.append(
             f"[0:a]atrim=start={seg.orig_start:.4f}:end={seg.orig_end:.4f},"
             f"asetpts=PTS-STARTPTS,"
             f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"{edge_fade_in}asetpts=PTS-STARTPTS[seg{seg.index}]"
+            f"{edge_fade_in}{edge_fade_out}asetpts=PTS-STARTPTS[seg{seg.index}]"
         )
 
-    counter = [0]
-    joined_label = _build_acrossfade_tree(segments, filter_lines, counter)
+    if use_fast_concat:
+        seg_refs = "".join(f"[seg{s.index}]" for s in segments)
+        filter_lines.append(f"{seg_refs}concat=n={len(segments)}:v=0:a=1[joined_fast]")
+        joined_label = "joined_fast"
+    else:
+        counter = [0]
+        joined_label = _build_acrossfade_tree(segments, filter_lines, counter)
 
     target_lufs = float(audio_config.target_lufs)
-    fade_out_st = max(0.0, float(edl_plan.edited_duration) - 0.018)
-    tail_fade = f"afade=t=out:st={fade_out_st:.4f}:d=0.018," if edl_plan.edited_duration > 0.08 else ""
+    actual_audio_dur = (
+        sum(max(0.0, float(s.orig_end) - float(s.orig_start)) for s in segments)
+        if use_fast_concat
+        else float(edl_plan.edited_duration)
+    )
+    fade_out_st = max(0.0, actual_audio_dur - 0.025)
+    tail_fade = f"afade=t=out:st={fade_out_st:.4f}:d=0.025," if actual_audio_dur > 0.10 else ""
     if audio_config.level_multi_speaker_voices:
         filter_lines.append(
             f"[{joined_label}]{tail_fade}dynaudnorm=f=150:g=15:p=0.9:m=10,"
@@ -854,6 +885,9 @@ def render_clean_audio(
         tf.write(filter_script_text)
         script_path = Path(tf.name)
 
+    wav_timeout = max(360, int(float(edl_plan.edited_duration) * 2.5) + 180)
+    mp3_timeout = max(180, int(float(edl_plan.edited_duration) * 0.75) + 120)
+
     try:
         base_cmd = [
             str(cfg.ffmpeg_path),
@@ -881,7 +915,7 @@ def render_clean_audio(
             [*base_cmd, "-/filter_complex", str(script_path), *tail_cmd],
             capture_output=True,
             text=True,
-            timeout=240,
+            timeout=wav_timeout,
             check=False,
         )
         if proc.returncode != 0 and "Unrecognized option '/filter_complex'" in proc.stderr:
@@ -889,7 +923,7 @@ def render_clean_audio(
                 [*base_cmd, "-filter_complex_script", str(script_path), *tail_cmd],
                 capture_output=True,
                 text=True,
-                timeout=240,
+                timeout=wav_timeout,
                 check=False,
             )
         if proc.returncode != 0:
@@ -911,7 +945,7 @@ def render_clean_audio(
                 "128k",
                 str(preview_mp3_path),
             ]
-            mp3_proc = subprocess.run(mp3_cmd, capture_output=True, text=True, timeout=120, check=False)
+            mp3_proc = subprocess.run(mp3_cmd, capture_output=True, text=True, timeout=mp3_timeout, check=False)
             if mp3_proc.returncode != 0:
                 raise RuntimeError(f"FFmpeg falló creando MP3 preview: {mp3_proc.stderr.strip()}")
 

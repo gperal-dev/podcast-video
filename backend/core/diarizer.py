@@ -149,21 +149,19 @@ def _extract_speaker_embedding(chunk: np.ndarray, sr: int = 16000) -> Optional[n
     return vec.astype(np.float32)
 
 
-def _cluster_embeddings_auto(
+def _cluster_embeddings_with_confidence(
     embeddings: list[np.ndarray],
     durations: list[float],
     max_speakers: int = 16,
-) -> list[int]:
-    """Cluster utterance embeddings into 1..N distinct speakers without over-splitting 1 voice."""
+) -> tuple[list[int], float]:
+    """Cluster utterance embeddings into 1..N distinct speakers and return (labels, silhouette_confidence)."""
     n = len(embeddings)
     if n <= 1:
-        return [0] * n
+        return [0] * n, 1.0
 
     mat = np.vstack(embeddings)
-    # Standardize feature scales across the episode/clip, clipping extreme outliers
     stds = np.std(mat, axis=0)
     stds = np.where(stds < 1e-4, 1.0, stds)
-    # Emphasize pitch & lower MFCCs for timbre discrimination while preventing noise dominance
     scaled = (mat - np.mean(mat, axis=0)) / stds
     norms = np.linalg.norm(scaled, axis=1, keepdims=True)
     norms = np.where(norms < 1e-6, 1.0, norms)
@@ -173,8 +171,8 @@ def _cluster_embeddings_auto(
     pairwise = np.nan_to_num(pairwise, nan=0.0, posinf=1.0, neginf=0.0)
     dist_square = squareform(pairwise)
 
-    if float(np.percentile(pairwise, 90)) < 0.32:
-        return [0] * n
+    if float(np.percentile(pairwise, 90)) < 0.34:
+        return [0] * n, 1.0
 
     Z = linkage(pairwise, method="average")
     upper_k = min(max_speakers, n)
@@ -185,29 +183,21 @@ def _cluster_embeddings_auto(
     for k in range(2, upper_k + 1):
         labels = fcluster(Z, t=k, criterion="maxclust") - 1
         counts = np.bincount(labels, minlength=k)
-        # Every speaker must represent a real presence (avoid tiny outlier clusters)
         min_items = 2 if n >= 4 else 1
         if np.min(counts) < min_items:
             continue
 
-        # Check cluster speech durations
         cluster_durs = [sum(durations[i] for i in range(n) if labels[i] == c) for c in range(k)]
         if min(cluster_durs) < (4.5 if sum(durations) > 90.0 else 1.4):
             continue
 
-        # Compute raw unscaled centroids to verify genuine vocal tract + F0 separation
         raw_centroids = []
-        scaled_centroids = []
         for c in range(k):
             idxs = [i for i in range(n) if labels[i] == c]
             rc = np.mean(mat[idxs], axis=0)
             rc_n = rc / max(1e-6, float(np.linalg.norm(rc)))
             raw_centroids.append(rc_n)
-            sc = np.mean(norm_mat[idxs], axis=0)
-            sc_n = sc / max(1e-6, float(np.linalg.norm(sc)))
-            scaled_centroids.append(sc_n)
 
-        # Minimum cosine distance between closest pair of speaker centroids
         min_raw_dist = 1.0
         for a in range(k):
             for b in range(a + 1, k):
@@ -215,11 +205,10 @@ def _cluster_embeddings_auto(
                 if d < min_raw_dist:
                     min_raw_dist = d
 
-        # Require meaningful acoustic separation in unscaled MFCC+F0 space
-        if min_raw_dist < 0.055:
+        # Stricter separation gate in unscaled MFCC+F0 space to prevent laughing/tone false splits
+        if min_raw_dist < 0.075:
             continue
 
-        # Silhouette score on normalized features
         sil_vals = []
         for i in range(n):
             ci = labels[i]
@@ -234,23 +223,72 @@ def _cluster_embeddings_auto(
             sil_vals.append((b_i - a_i) / denom)
 
         sil = float(np.mean(sil_vals))
-        if sil >= 0.19 and sil > best_score:
+        # Raise silhouette confidence threshold from 0.19 -> 0.26 to reject noisy multi-color jitter
+        if sil >= 0.26 and sil > best_score:
             best_score = sil
             best_k = k
 
     if best_k == 1:
-        return [0] * n
+        return [0] * n, 1.0
 
     final_labels = (fcluster(Z, t=best_k, criterion="maxclust") - 1).tolist()
 
-    # Order speaker IDs deterministically by chronological first appearance
     remap: dict[int, int] = {}
     ordered: list[int] = []
     for lbl in final_labels:
         if lbl not in remap:
             remap[lbl] = len(remap)
         ordered.append(remap[lbl])
-    return ordered
+    return ordered, round(best_score, 4)
+
+
+def _cluster_embeddings_auto(
+    embeddings: list[np.ndarray],
+    durations: list[float],
+    max_speakers: int = 16,
+) -> list[int]:
+    """Cluster utterance embeddings into 1..N distinct speakers without over-splitting 1 voice."""
+    labels, _ = _cluster_embeddings_with_confidence(embeddings, durations, max_speakers=max_speakers)
+    return labels
+
+
+def evaluate_speaker_stability(words: list[WordTimestamp]) -> tuple[bool, float, str]:
+    """Detect erratic speaker switching (<1.4s micro-runs or excessive rapid flips) for clean subtitle fallback."""
+    if not words:
+        return True, 1.0, ""
+    runs: list[tuple[str, float]] = []
+    cur_sp = words[0].speaker or "SPEAKER_01"
+    cur_start = float(words[0].start)
+    cur_end = float(words[0].end)
+    for w in words[1:]:
+        sp = w.speaker or "SPEAKER_01"
+        if sp != cur_sp:
+            runs.append((cur_sp, max(0.05, cur_end - cur_start)))
+            cur_sp = sp
+            cur_start = float(w.start)
+        cur_end = float(w.end)
+    runs.append((cur_sp, max(0.05, cur_end - cur_start)))
+
+    distinct = {r[0] for r in runs}
+    if len(distinct) <= 1 or len(runs) <= 2:
+        return True, 1.0, ""
+
+    total_dur = max(1.0, float(words[-1].end) - float(words[0].start))
+    flips = len(runs) - 1
+    flips_per_min = (flips / total_dur) * 60.0
+    short_runs = sum(1 for _, d in runs if d < 1.35)
+    short_ratio = short_runs / max(1, len(runs))
+    avg_run = total_dur / max(1, len(runs))
+
+    # Rapid jittery ping-pong (<1.4s runs frequently, or >32 switches/min with short turns) -> low confidence
+    if (short_ratio >= 0.45 and flips >= 4) or (flips_per_min > 34.0 and avg_run < 1.65):
+        conf = max(0.1, round(1.0 - min(0.85, short_ratio * 0.6 + (flips_per_min / 80.0)), 3))
+        return False, conf, (
+            f"Diarización inestable ({flips} cambios/{total_dur:.0f}s, "
+            f"{short_runs}/{len(runs)} turnos <1.35s); usando color único limpio"
+        )
+    conf = min(1.0, round(max(0.55, 1.0 - short_ratio * 0.35), 3))
+    return True, conf, ""
 
 
 def assign_speaker_colors(

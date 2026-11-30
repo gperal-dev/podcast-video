@@ -69,8 +69,8 @@ def resolve_truetype_family(font_path: Optional[Path], fallback_name: str) -> st
 def get_canvas_and_safe_margins(aspect: AspectRatio) -> tuple[int, int, int, int, int]:
     """Return `(play_res_x, play_res_y, margin_l, margin_r, margin_v)` respecting platform UI safe zones."""
     if aspect == "9:16":
-        # Safe from TikTok / Reels / YT Shorts bottom caption & right action bar
-        return 1080, 1920, 72, 145, 360
+        # Symmetric horizontal margins keep Alignment=2 truly centered so lines never clip on the left
+        return 1080, 1920, 96, 96, 360
     if aspect == "1:1":
         return 1080, 1080, 80, 80, 120
     # 16:9
@@ -92,14 +92,17 @@ def group_words_into_lines(
     limit = max(1, int(words_per_line))
 
     for w in surviving:
+        tok = w.word.strip().upper() if uppercase else w.word.strip()
         if cur:
             gap = w.start - cur[-1].end
             prev_ends_sentence = cur[-1].word.strip().endswith((".", "?", "!"))
             speaker_changed = bool(cur[-1].speaker and w.speaker and cur[-1].speaker != w.speaker)
-            if len(cur) >= limit or gap >= 0.45 or prev_ends_sentence or speaker_changed:
+            cur_chars = sum(len(x.word) for x in cur) + len(cur)
+            max_chars = 26 if limit <= 4 else 42
+            too_wide = (cur_chars + len(tok)) > max_chars
+            if len(cur) >= limit or gap >= 0.45 or prev_ends_sentence or speaker_changed or too_wide:
                 lines.append(cur)
                 cur = []
-        tok = w.word.strip().upper() if uppercase else w.word.strip()
         cur.append(w.model_copy(update={"word": tok}))
 
     if cur:
@@ -138,7 +141,7 @@ def _build_ass_header(
         "Title: PodcastForge Studio Subtitles\n"
         f"PlayResX: {res_x}\n"
         f"PlayResY: {res_y}\n"
-        "WrapStyle: 2\n"
+        "WrapStyle: 0\n"
         "ScaledBorderAndShadow: yes\n\n"
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "

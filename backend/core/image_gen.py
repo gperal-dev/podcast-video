@@ -120,12 +120,14 @@ def generate_preview_image(
             "model": model,
             "modalities": ["image", "text"],
             "messages": [{"role": "user", "content": enriched_prompt}],
+            "usage": {"include": True},
             "image_config": {"aspect_ratio": aspect_ratio},
         }
         payload_plain: dict[str, Any] = {
             "model": model,
             "modalities": ["image", "text"],
             "messages": [{"role": "user", "content": enriched_prompt}],
+            "usage": {"include": True},
         }
 
         for attempt_idx, payload in enumerate((payload_with_cfg, payload_plain)):
@@ -173,6 +175,7 @@ def generate_preview_image(
                 "width": width,
                 "height": height,
                 "aspect_ratio": aspect_ratio,
+                "cost_usd": float(((body.get("usage") or {}).get("cost")) or 0.039),
             }
 
     raise RuntimeError(f"No se pudo generar la imagen con IA: {last_err}")

@@ -1,0 +1,14 @@
+{
+  "archive_id": "prueba_3_20261130_115131",
+  "original_profile_id": "prueba_3",
+  "name": "Prueba 3",
+  "podcast_name": "Automatizarbelli",
+  "deleted_at": "2026-11-30T11:51:31.069224+00:00",
+  "watch_folder": null,
+  "watch_processed_folder": null,
+  "input_folder": null,
+  "output_folders": [
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\2026-11-26_graciosoprueba"
+  ],
+  "jobs_count": 1
+}

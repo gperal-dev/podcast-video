@@ -54,6 +54,11 @@ def _load_clean_env(env_path: Path) -> dict[str, str]:
         "WHISPER_DEVICE",
         "WHISPER_COMPUTE_TYPE",
         "FFMPEG_THREADS",
+        "MAX_CONCURRENT_JOBS",
+        "DEFAULT_CURRENCY",
+        "MONTHLY_BUDGET_EUR",
+        "BUDGET_PERIOD",
+        "USD_TO_EUR_RATE",
         "HOST",
         "PORT",
         "FFMPEG_PATH",
@@ -137,6 +142,11 @@ class Settings(BaseModel):
     whisper_compute_type: str = "int8"
 
     ffmpeg_threads: int = 4
+    max_concurrent_jobs: int = 2
+    default_currency: str = "EUR"
+    monthly_budget_eur: float = 25.0
+    budget_period: str = "monthly"
+    usd_to_eur_rate: float = 0.92
     host: str = "127.0.0.1"
     port: int = 8000
 
@@ -159,6 +169,13 @@ class Settings(BaseModel):
 def _safe_int(val: str, default: int) -> int:
     try:
         return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: str, default: float) -> float:
+    try:
+        return float(val)
     except (TypeError, ValueError):
         return default
 
@@ -192,6 +209,11 @@ def load_settings() -> Settings:
         whisper_device=(values.get("WHISPER_DEVICE") or "auto").lower(),
         whisper_compute_type=(values.get("WHISPER_COMPUTE_TYPE") or "int8").lower(),
         ffmpeg_threads=max(1, _safe_int(values.get("FFMPEG_THREADS", "4"), 4)),
+        max_concurrent_jobs=max(1, min(6, _safe_int(values.get("MAX_CONCURRENT_JOBS", "2"), 2))),
+        default_currency=(values.get("DEFAULT_CURRENCY") or "EUR").upper(),
+        monthly_budget_eur=max(0.01, _safe_float(values.get("MONTHLY_BUDGET_EUR", "25.0"), 25.0)),
+        budget_period=(values.get("BUDGET_PERIOD") or "monthly").lower(),
+        usd_to_eur_rate=max(0.1, _safe_float(values.get("USD_TO_EUR_RATE", "0.92"), 0.92)),
         host=values.get("HOST") or "127.0.0.1",
         port=_safe_int(values.get("PORT", "8000"), 8000),
         ffmpeg_path=ffmpeg_bin,
@@ -217,7 +239,7 @@ def update_env_key(key: str, new_value: str, env_path: Optional[Path] = None) ->
     """Update a single variable line in .env without modifying keys or comments."""
     target = env_path or (BASE_DIR / ".env")
     if not target.exists():
-        return
+        target.write_text("", encoding="utf-8")
     lines = target.read_text(encoding="utf-8").splitlines(keepends=True)
     pattern = re.compile(rf"^(\s*{re.escape(key)}\s*=).*$")
     updated = False

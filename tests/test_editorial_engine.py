@@ -485,7 +485,7 @@ def test_post_cut_metadata_and_blind_audit_refine() -> None:
         "proper_nouns": ["Beatrice Shilling", "Spitfire"],
     }
     ic_res = generate_intro_curtain_script(clip, profile, vb, mock)  # type: ignore[arg-type]
-    assert mock.intro_calls[0][0] == "fast"
+    assert mock.intro_calls[0][0] == "editorial"
     assert "Beatrice Shilling" in mock.intro_calls[0][1]
     assert "Segunda Guerra Mundial 1940" in mock.intro_calls[0][1]
     assert "Nombre de Beatrice Shilling" in mock.intro_calls[0][1]
@@ -1434,6 +1434,7 @@ def test_vision_uses_detail_low_and_skips_deepseek(tmp_path: Path) -> None:
     cfg = get_settings().model_copy(
         update={
             "openrouter_api_key": "sk-test-dummy",
+            "openrouter_model_fast": "google/gemini-2.5-flash-lite",
             "openrouter_model_editorial": "deepseek/deepseek-v3.2",
             "processing_dir": tmp_path,
         }

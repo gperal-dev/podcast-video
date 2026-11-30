@@ -1,0 +1,14 @@
+{
+  "archive_id": "biograf_as_personas_20261130_115110",
+  "original_profile_id": "biograf_as_personas",
+  "name": "Biograf\u00edas personas",
+  "podcast_name": "Pruebabelli",
+  "deleted_at": "2026-11-30T11:51:10.052819+00:00",
+  "watch_folder": "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\input\\biograf_as_personas",
+  "watch_processed_folder": null,
+  "input_folder": "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\input\\biograf_as_personas",
+  "output_folders": [
+    "C:\\Users\\gpera\\Desktop\\Proyectos\\Podcast Video\\output\\2026-11-25_historia_personal_prueba"
+  ],
+  "jobs_count": 11
+}

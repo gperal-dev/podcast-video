@@ -16,6 +16,7 @@ from backend.core.diagnostics import run_full_doctor
 from backend.core.pipeline import JobManager
 from backend.core.profile_store import ProfileStore
 from backend.core.watcher import FolderWatcher
+from backend.models.job import PerformanceMode
 
 
 app = typer.Typer(
@@ -150,9 +151,15 @@ def run_job(
     long: Optional[int] = typer.Option(None, "--long", help="Cantidad de vídeos largos (12 min)."),
     auto: bool = typer.Option(True, "--auto/--review", help="Ejecuta hasta el render final o pausa tras storyboard."),
     mode: Optional[str] = typer.Option(None, "--mode", help="Modo de ejecución: auto | semi_auto | review."),
+    performance: PerformanceMode = typer.Option("balanced", "--performance", help="Modo de rendimiento paralelo: eco | balanced | turbo."),
     visual_hook: Optional[bool] = typer.Option(None, "--visual-hook/--no-visual-hook", help="Activa o desactiva el gancho visual a pantalla completa."),
     visual_hook_style: Optional[str] = typer.Option(None, "--visual-hook-style", help="Estilo del gancho visual (kinetic_fullscreen, editorial_card, bold_minimal)."),
     media_providers: Optional[str] = typer.Option(None, "--media-providers", help="Proveedores visuales separados por coma (custom_images,pexels,pixabay,wikimedia_commons,internet_archive)."),
+    focus: str = typer.Option("", "--focus", help="Directriz editorial libre para centrar el episodio (ej. 'solo chistes y humor' o un tema concreto)."),
+    focus_preset: Optional[str] = typer.Option(None, "--focus-preset", help="Preset de enfoque: auto_default|humor_jokes|specific_topic|autobiography_stories|educational_insights|debate_opinions|custom."),
+    focus_strictness: Optional[str] = typer.Option(None, "--focus-strictness", help="Nivel de estrictez del enfoque: prefer | strict."),
+    intro_mode: Optional[str] = typer.Option(None, "--intro-mode", help="Política de cortinilla: off | auto_if_needed | always."),
+    intro_presentation: Optional[str] = typer.Option(None, "--intro-presentation", help="Presentación de cortinilla: tts_curtain | visual_banner_no_voice | visual_card_silent."),
     save_analytics: bool = typer.Option(False, "--save-analytics/--no-save-analytics", help="Guarda informe interactivo de análisis IA en analytics_studio/."),
 ) -> None:
     """Ejecuta el pipeline completo sobre un podcast."""
@@ -179,6 +186,19 @@ def run_job(
             raise typer.Exit(code=1)
         eff_execution_mode = m_clean
 
+    eff_perf_mode: PerformanceMode = "balanced"
+    if performance:
+        p_clean = str(performance).strip().lower()
+        if p_clean not in ("eco", "balanced", "turbo"):
+            console.print(f"[red]Rendimiento inválido: '{performance}'. Usa eco, balanced o turbo.[/red]")
+            raise typer.Exit(code=1)
+        eff_perf_mode = p_clean  # type: ignore[assignment]
+
+    clean_focus_preset = focus_preset.strip() if focus_preset and focus_preset.strip() else None
+    clean_strict = focus_strictness.strip() if focus_strictness and focus_strictness.strip() else None
+    clean_intro_mode = intro_mode.strip() if intro_mode and intro_mode.strip() else None
+    clean_intro_pres = intro_presentation.strip() if intro_presentation and intro_presentation.strip() else None
+
     jm = JobManager(get_settings())
     job = jm.create_job(
         profile_id=profile,
@@ -190,11 +210,17 @@ def run_job(
         long_count=long,
         auto_mode=auto,
         execution_mode=eff_execution_mode,  # type: ignore[arg-type]
+        performance_mode=eff_perf_mode,
         visual_hook_enabled=visual_hook,
         visual_hook_style=visual_hook_style,
         allowed_media_providers=parsed_provs,
         output_dir_override=output_dir.strip() if output_dir else None,
         save_analytics_report=save_analytics,
+        user_focus_prompt=focus.strip(),
+        content_focus_preset=clean_focus_preset,
+        focus_strictness=clean_strict,
+        intro_curtain_mode=clean_intro_mode,
+        intro_curtain_presentation=clean_intro_pres,
     )
     console.print(f"[bold cyan]Trabajo creado:[/bold cyan] {job.job_id} (modo={job.execution_mode})")
     final_job = jm.run_job_sync(

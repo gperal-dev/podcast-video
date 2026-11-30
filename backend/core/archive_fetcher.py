@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -12,6 +13,7 @@ import httpx
 from PIL import Image
 
 from backend.config import Settings, get_settings
+from backend.core.fs_utils import atomic_replace
 from backend.models.profile import AspectRatio
 
 
@@ -324,6 +326,7 @@ class ArchiveFetcher:
         dest = self.cache_dir / fname
 
         if not dest.exists() or dest.stat().st_size < 2048:
+            tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:6]}.part")
             try:
                 with httpx.stream(
                     "GET",
@@ -334,13 +337,13 @@ class ArchiveFetcher:
                 ) as resp:
                     if resp.status_code != 200:
                         return None
-                    tmp = dest.with_suffix(dest.suffix + ".part")
                     with tmp.open("wb") as fh:
                         for chunk in resp.iter_bytes(65536):
                             if chunk:
                                 fh.write(chunk)
-                    tmp.replace(dest)
+                    atomic_replace(tmp, dest)
             except Exception:
+                tmp.unlink(missing_ok=True)
                 return None
 
         if not dest.exists() or dest.stat().st_size < 2048:

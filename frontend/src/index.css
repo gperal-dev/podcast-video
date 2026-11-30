@@ -1,7 +1,78 @@
 @import "tailwindcss";
 
-:root {
-  --accent: #4f46e5;
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #f5f5f2;
+  --bg-surface: #ffffff;
+  --bg-subtle: #ecece7;
+  --bg-inset: #e4e4de;
+  --border-subtle: #e2e2dc;
+  --border-strong: #c9c9c0;
+  --ink-primary: #141518;
+  --ink-secondary: #525660;
+  --ink-muted: #7c808b;
+  --accent: #d94f1e;
+  --accent-hover: #bd4116;
+  --accent-ink: #ffffff;
+  --accent-soft: #fbece6;
+  --ok: #157a4b;
+  --ok-soft: #e7f4ed;
+  --warn: #b56a00;
+  --warn-soft: #fbf2e1;
+  --danger: #c22e2e;
+  --danger-soft: #fbe9e9;
+  --info: #1e5a8a;
+  --info-soft: #e8f1f8;
+  --console-bg: #141518;
+  --console-ink: #e8eaee;
+  --console-muted: #7d8390;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #111214;
+  --bg-surface: #181a1e;
+  --bg-subtle: #202329;
+  --bg-inset: #282c34;
+  --border-subtle: #2a2d35;
+  --border-strong: #3c404b;
+  --ink-primary: #f0f1f4;
+  --ink-secondary: #a1a6b2;
+  --ink-muted: #707582;
+  --accent: #e86332;
+  --accent-hover: #f27547;
+  --accent-ink: #ffffff;
+  --accent-soft: #2e1d17;
+  --ok: #30a46c;
+  --ok-soft: #13281d;
+  --warn: #e5931c;
+  --warn-soft: #2c200f;
+  --danger: #e5484d;
+  --danger-soft: #2d1618;
+  --info: #5299d3;
+  --info-soft: #142331;
+  --console-bg: #0c0d0f;
+  --console-ink: #e5e7ec;
+  --console-muted: #6c727f;
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  line-height: 1.5;
+}
+
+.font-mono,
+code,
+pre {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 input,
@@ -12,14 +83,82 @@ button {
 }
 
 :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
-  outline: 3px solid #4f46e5;
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
 input[type="checkbox"],
 input[type="radio"],
 input[type="range"] {
-  accent-color: #4f46e5;
+  accent-color: var(--accent);
+}
+
+/* Validation feedback only after user interaction */
+input:user-invalid,
+textarea:user-invalid,
+select:user-invalid {
+  border-color: var(--danger);
+}
+
+/* Reusable studio surfaces */
+.studio-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+}
+
+.studio-card-subtle {
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.studio-input {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  color: var(--ink-primary);
+  border-radius: 7px;
+  transition: border-color 150ms ease;
+}
+
+.studio-input:focus {
+  border-color: var(--accent);
+}
+
+.studio-btn-primary {
+  background-color: var(--accent);
+  color: var(--accent-ink);
+  border: 1px solid transparent;
+  border-radius: 7px;
+  font-weight: 600;
+  transition: background-color 140ms ease;
+}
+
+.studio-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+
+.studio-btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.studio-btn-secondary {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  font-weight: 500;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.studio-btn-secondary:hover:not(:disabled) {
+  background-color: var(--bg-subtle);
+}
+
+.studio-btn-secondary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* Native <dialog> modal scroll containment per modern-web-guidance */
@@ -29,13 +168,13 @@ dialog:modal {
   border: none;
   padding: 0;
   background: transparent;
-  max-width: min(96vw, 64rem);
+  color: var(--ink-primary);
+  max-width: min(96vw, 72rem);
   max-height: 92vh;
 }
 
 dialog::backdrop {
-  background: rgb(15 23 42 / 0.72);
-  backdrop-filter: blur(4px);
+  background: rgb(15 17 21 / 0.65);
   overflow: hidden;
   overscroll-behavior: contain;
 }
@@ -45,6 +184,7 @@ dialog::backdrop {
   display: flex;
   overflow-x: auto;
   scrollbar-width: none;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 [role="tablist"]::-webkit-scrollbar {
@@ -54,11 +194,94 @@ dialog::backdrop {
 [role="tab"] {
   position: relative;
   flex: none;
+  color: var(--ink-secondary);
+}
+
+[role="tab"][aria-selected="true"] {
+  color: var(--ink-primary);
+  font-weight: 600;
 }
 
 [role="tab"][aria-selected="true"]::after {
   content: "";
   position: absolute;
   inset: auto 0 0;
-  border-block-end: 3px solid var(--accent);
+  border-block-end: 2px solid var(--accent);
+}
+
+/* Precision SVG animations strictly gated by prefers-reduced-motion: no-preference */
+@keyframes pf-spin-slow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pf-wave-bar {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes pf-scan-sweep {
+  0% {
+    transform: translateX(-8px);
+    opacity: 0.45;
+  }
+  50% {
+    transform: translateX(8px);
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(-8px);
+    opacity: 0.45;
+  }
+}
+
+@keyframes pf-pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pf-anim-active .pf-spin-gear {
+    transform-origin: center;
+    animation: pf-spin-slow 6s linear infinite;
+  }
+
+  .pf-anim-active .pf-wave-1 {
+    transform-origin: bottom;
+    animation: pf-wave-bar 1.1s ease-in-out infinite;
+  }
+  .pf-anim-active .pf-wave-2 {
+    transform-origin: bottom;
+    animation: pf-wave-bar 1.1s ease-in-out 0.18s infinite;
+  }
+  .pf-anim-active .pf-wave-3 {
+    transform-origin: bottom;
+    animation: pf-wave-bar 1.1s ease-in-out 0.36s infinite;
+  }
+  .pf-anim-active .pf-wave-4 {
+    transform-origin: bottom;
+    animation: pf-wave-bar 1.1s ease-in-out 0.54s infinite;
+  }
+
+  .pf-anim-active .pf-scan-beam {
+    animation: pf-scan-sweep 2.2s ease-in-out infinite;
+  }
+
+  .pf-anim-active .pf-live-dot {
+    animation: pf-pulse-dot 1.8s ease-in-out infinite;
+  }
 }

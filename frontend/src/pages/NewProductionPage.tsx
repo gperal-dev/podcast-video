@@ -14,13 +14,19 @@ import {
 import { api } from "../api/client";
 import {
   ALL_MEDIA_PROVIDERS,
+  CONTENT_FOCUS_PRESETS,
   type AIImagePreviewResponse,
   type AspectRatio,
+  type ContentFocusPreset,
   type ExecutionMode,
+  type FocusStrictness,
   type ImageDisplayMode,
   type ImagePriority,
+  type IntroCurtainMode,
+  type IntroCurtainPresentation,
   type JobState,
   type MediaProviderId,
+  type PerformanceMode,
   type PodcasterProfile,
   type VisualHookStyle,
   type WatcherStatus,
@@ -76,6 +82,7 @@ export function NewProductionPage({
   const [mediumCount, setMediumCount] = useState(currentProfile?.quotas.medium_videos_count ?? 1);
   const [longCount, setLongCount] = useState(currentProfile?.quotas.long_videos_count ?? 1);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>("auto");
+  const [performanceMode, setPerformanceMode] = useState<PerformanceMode>("balanced");
   const [pauseBeforeRender, setPauseBeforeRender] = useState(false);
   const [saveAnalyticsReport, setSaveAnalyticsReport] = useState(false);
 
@@ -92,6 +99,15 @@ export function NewProductionPage({
 
   const [hookOverride, setHookOverride] = useState<"inherit" | "on" | "off">("inherit");
   const [introCurtainOverride, setIntroCurtainOverride] = useState<"inherit" | "on" | "off">("inherit");
+  const [introModeOverride, setIntroModeOverride] = useState<"inherit" | IntroCurtainMode>("inherit");
+  const [introPresOverride, setIntroPresOverride] = useState<"inherit" | IntroCurtainPresentation>("inherit");
+  const [focusPreset, setFocusPreset] = useState<ContentFocusPreset>(
+    currentProfile?.content_focus_preset || "auto_default",
+  );
+  const [userFocusPrompt, setUserFocusPrompt] = useState<string>(currentProfile?.user_focus_prompt || "");
+  const [focusStrictness, setFocusStrictness] = useState<FocusStrictness>(
+    currentProfile?.focus_strictness || "prefer",
+  );
   const [outroCurtainOverride, setOutroCurtainOverride] = useState<"inherit" | "on" | "off">("inherit");
   const [hookStyleOverride, setHookStyleOverride] = useState<VisualHookStyle>(
     currentProfile?.subtitles.visual_hook_style ?? "kinetic_fullscreen",
@@ -194,6 +210,7 @@ export function NewProductionPage({
       fd.append("medium_count", String(mediumCount));
       fd.append("long_count", String(longCount));
       fd.append("execution_mode", executionMode);
+      fd.append("performance_mode", performanceMode);
       fd.append("pause_before_render", String(executionMode === "review_before_render" || pauseBeforeRender));
       fd.append(
         "auto_mode",
@@ -203,8 +220,17 @@ export function NewProductionPage({
       if (hookOverride !== "inherit") {
         fd.append("visual_hook_enabled", String(hookOverride === "on"));
       }
-      if (introCurtainOverride !== "inherit") {
+      fd.append("content_focus_preset", focusPreset);
+      fd.append("user_focus_prompt", userFocusPrompt.trim());
+      fd.append("focus_strictness", focusStrictness);
+      if (introModeOverride !== "inherit") {
+        fd.append("intro_curtain_mode", introModeOverride);
+        fd.append("intro_curtain_enabled", String(introModeOverride !== "off"));
+      } else if (introCurtainOverride !== "inherit") {
         fd.append("intro_curtain_enabled", String(introCurtainOverride === "on"));
+      }
+      if (introPresOverride !== "inherit") {
+        fd.append("intro_curtain_presentation", introPresOverride);
       }
       if (outroCurtainOverride !== "inherit") {
         fd.append("outro_curtain_enabled", String(outroCurtainOverride === "on"));
@@ -778,34 +804,69 @@ export function NewProductionPage({
               Si activas la cortinilla inicial, se reproduce antes del podcast con su voz IA de contexto y sustituye al gancho tradicional sobre el podcast.
             </p>
             <div className="mt-3 space-y-3 text-xs">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
+                <div className="font-semibold text-slate-800">¿En qué quieres que se centre este episodio?</div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <select
+                    aria-label="Enfoque del episodio"
+                    value={focusPreset}
+                    onChange={(e) => setFocusPreset(e.target.value as ContentFocusPreset)}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                  >
+                    {CONTENT_FOCUS_PRESETS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Estrictez"
+                    value={focusStrictness}
+                    onChange={(e) => setFocusStrictness(e.target.value as FocusStrictness)}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="prefer">Priorizar enfoque</option>
+                    <option value="strict">Estricto (sin relleno)</option>
+                  </select>
+                </div>
+                <input
+                  type="text"
+                  value={userFocusPrompt}
+                  onChange={(e) => setUserFocusPrompt(e.target.value)}
+                  placeholder="Ej. Solo chistes y humor / Solo consejos prácticos..."
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                />
+              </div>
+
               <div>
-                <div className="mb-1.5 font-semibold text-slate-700">Cortinilla inicial con voz IA</div>
-                <div className="grid grid-cols-3 gap-2">
-                  {(
-                    [
-                      ["inherit", `Del perfil (${currentProfile?.intro_curtain?.enabled ?? true ? "Sí" : "No"})`],
-                      ["on", "Activar en todos"],
-                      ["off", "Desactivar"],
-                    ] as ["inherit" | "on" | "off", string][]
-                  ).map(([val, lbl]) => (
-                    <label
-                      key={val}
-                      className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border px-2 py-2 font-semibold ${
-                        introCurtainOverride === val
-                          ? "border-indigo-500 bg-indigo-50 text-indigo-900"
-                          : "border-slate-200 bg-white text-slate-700"
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="intro_curtain_override"
-                        checked={introCurtainOverride === val}
-                        onChange={() => setIntroCurtainOverride(val)}
-                        className="h-3.5 w-3.5"
-                      />
-                      <span>{lbl}</span>
-                    </label>
-                  ))}
+                <div className="mb-1.5 font-semibold text-slate-700">Política y estilo de cortinilla inicial</div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <select
+                    aria-label="Política de cortinilla"
+                    value={introModeOverride}
+                    onChange={(e) => {
+                      const v = e.target.value as "inherit" | IntroCurtainMode;
+                      setIntroModeOverride(v);
+                      setIntroCurtainOverride(v === "inherit" ? "inherit" : v === "off" ? "off" : "on");
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-medium"
+                  >
+                    <option value="inherit">Del perfil ({currentProfile?.intro_curtain?.mode || "auto_if_needed"})</option>
+                    <option value="auto_if_needed">Solo si falta contexto</option>
+                    <option value="always">Siempre</option>
+                    <option value="off">Sin cortinilla (audio original)</option>
+                  </select>
+                  <select
+                    aria-label="Modalidad de cortinilla"
+                    value={introPresOverride}
+                    onChange={(e) => setIntroPresOverride(e.target.value as "inherit" | IntroCurtainPresentation)}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-medium"
+                  >
+                    <option value="inherit">Estilo del perfil</option>
+                    <option value="tts_curtain">Con voz IA mejorada (Opción A)</option>
+                    <option value="visual_banner_no_voice">Rótulo visual SIN voz IA (voz en t=0)</option>
+                    <option value="visual_card_silent">Tarjeta breve sin voz IA</option>
+                  </select>
                 </div>
               </div>
 
@@ -1021,6 +1082,47 @@ export function NewProductionPage({
                   </div>
                 </div>
               </label>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                <div className="text-xs font-semibold text-slate-800">
+                  Rendimiento paralelo (CPU / API)
+                </div>
+                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  {(
+                    [
+                      {
+                        id: "eco" as PerformanceMode,
+                        title: "Eco (Bajo CPU)",
+                        desc: "Poca carga paralela; ideal si usas otras apps.",
+                      },
+                      {
+                        id: "balanced" as PerformanceMode,
+                        title: "Equilibrado (Rec.)",
+                        desc: "Paralelismo IA/stock + 2 hilos de render sin saturar.",
+                      },
+                      {
+                        id: "turbo" as PerformanceMode,
+                        title: "Turbo (Máx. vel.)",
+                        desc: "Máxima concurrencia en Fase 2-5 para máxima rapidez.",
+                      },
+                    ] as const
+                  ).map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => setPerformanceMode(preset.id)}
+                      className={`rounded-xl border p-2.5 text-left transition ${
+                        performanceMode === preset.id
+                          ? "border-indigo-500 bg-indigo-50 text-indigo-950"
+                          : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">{preset.title}</div>
+                      <div className="mt-0.5 text-[11px] opacity-80">{preset.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-indigo-200 bg-indigo-50/30 p-3 hover:bg-indigo-50/60">
                 <input

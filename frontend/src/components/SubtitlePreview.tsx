@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Eye, Smartphone, Monitor, Square, Sparkles, Captions } from "lucide-react";
+import { Captions, Eye, Monitor, Smartphone, Square, Type } from "lucide-react";
 import type { AspectRatio, SubtitleStyleConfig } from "../types";
 
 interface SubtitlePreviewProps {
@@ -105,19 +105,21 @@ export function SubtitlePreview({ profileId, subtitles, visualTone }: SubtitlePr
               <button
                 type="button"
                 onClick={() => setPreviewMode("hook")}
-                className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                  effectiveMode === "hook" ? "bg-amber-500 text-slate-950 font-bold" : "text-slate-300 hover:text-white"
+                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition ${
+                  effectiveMode === "hook" ? "font-bold text-white" : "text-slate-300 hover:text-white"
                 }`}
+                style={effectiveMode === "hook" ? { backgroundColor: "var(--accent)" } : undefined}
               >
-                <Sparkles className="h-3 w-3" aria-hidden="true" />
+                <Type className="h-3 w-3" aria-hidden="true" />
                 Gancho (0–3s)
               </button>
               <button
                 type="button"
                 onClick={() => setPreviewMode("subs")}
-                className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                  effectiveMode === "subs" ? "bg-indigo-600 text-white" : "text-slate-300 hover:text-white"
+                className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition ${
+                  effectiveMode === "subs" ? "text-white" : "text-slate-300 hover:text-white"
                 }`}
+                style={effectiveMode === "subs" ? { backgroundColor: "var(--accent)" } : undefined}
               >
                 <Captions className="h-3 w-3" aria-hidden="true" />
                 Subtítulos
@@ -125,13 +127,14 @@ export function SubtitlePreview({ profileId, subtitles, visualTone }: SubtitlePr
             </div>
           )}
 
-          <div className="flex items-center gap-1 rounded-lg bg-slate-800 p-1">
+          <div className="flex items-center gap-1 rounded-lg bg-neutral-800 p-1">
             <button
               type="button"
               onClick={() => setAspect("9:16")}
-              className={`flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition ${
-                aspect === "9:16" ? "bg-indigo-600 text-white" : "text-slate-300 hover:text-white"
+              className={`flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
+                aspect === "9:16" ? "text-white" : "text-neutral-300 hover:text-white"
               }`}
+              style={aspect === "9:16" ? { backgroundColor: "var(--accent)" } : undefined}
             >
               <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
               9:16
@@ -139,9 +142,10 @@ export function SubtitlePreview({ profileId, subtitles, visualTone }: SubtitlePr
             <button
               type="button"
               onClick={() => setAspect("16:9")}
-              className={`flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition ${
-                aspect === "16:9" ? "bg-indigo-600 text-white" : "text-slate-300 hover:text-white"
+              className={`flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
+                aspect === "16:9" ? "text-white" : "text-neutral-300 hover:text-white"
               }`}
+              style={aspect === "16:9" ? { backgroundColor: "var(--accent)" } : undefined}
             >
               <Monitor className="h-3.5 w-3.5" aria-hidden="true" />
               16:9
@@ -149,9 +153,10 @@ export function SubtitlePreview({ profileId, subtitles, visualTone }: SubtitlePr
             <button
               type="button"
               onClick={() => setAspect("1:1")}
-              className={`flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition ${
-                aspect === "1:1" ? "bg-indigo-600 text-white" : "text-slate-300 hover:text-white"
+              className={`flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
+                aspect === "1:1" ? "text-white" : "text-neutral-300 hover:text-white"
               }`}
+              style={aspect === "1:1" ? { backgroundColor: "var(--accent)" } : undefined}
             >
               <Square className="h-3.5 w-3.5" aria-hidden="true" />
               1:1
@@ -160,9 +165,9 @@ export function SubtitlePreview({ profileId, subtitles, visualTone }: SubtitlePr
         </div>
       </div>
 
-      <div className="flex flex-col items-center justify-center rounded-xl bg-slate-950/70 p-4">
+      <div className="flex flex-col items-center justify-center rounded-lg bg-neutral-950 p-4">
         <div
-          className={`relative overflow-hidden rounded-xl border border-slate-700 bg-gradient-to-br from-slate-800 via-slate-900 to-indigo-950 shadow-2xl ${frameClass}`}
+          className={`relative overflow-hidden rounded-lg border border-neutral-700 bg-neutral-900 shadow-lg ${frameClass}`}
         >
           {/* Ambient visual tone label */}
           <div className="absolute inset-0 flex items-center justify-center opacity-25">

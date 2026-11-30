@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Check, CheckCircle2, Compass, Layers, LifeBuoy, Loader2, Plus, Sparkles } from "lucide-react";
+import { Check, CheckCircle2, Compass, Layers, LifeBuoy, ListFilter, Loader2, Plus } from "lucide-react";
 import { api, clipTypeLabel, formatDuration } from "../api/client";
 import type { ClipCandidate, ClipType, EditorialBlockItem, JobState, RejectedCandidateRecord } from "../types";
 
@@ -142,38 +142,51 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
   };
 
   return (
-    <section className="space-y-4 rounded-2xl border-2 border-indigo-400 bg-indigo-50/35 p-5 shadow-sm">
+    <section
+      className="studio-card space-y-4 p-5"
+      style={{ borderColor: "var(--accent)" }}
+    >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="flex items-center gap-2 text-lg font-bold text-slate-900">
-            <Compass className="h-5 w-5 text-indigo-600" aria-hidden="true" />
+          <h2 className="flex items-center gap-2 text-base font-bold" style={{ color: "var(--ink-primary)" }}>
+            <Compass className="h-4 w-4" style={{ color: "var(--accent)" }} aria-hidden="true" />
             Selección Semiautomática de Temas ({selectedList.length} elegidos)
           </h2>
-          <p className="mt-0.5 text-xs text-slate-600">
+          <p className="mt-0.5 text-xs" style={{ color: "var(--ink-secondary)" }}>
             Escucha cualquier fragmento del audio original antes de continuar. Solo se transcribirán en Pasada 2, buscarán stock y renderizarán los temas que marques aquí.
           </p>
+          {(job.user_focus_prompt || (job.content_focus_preset && job.content_focus_preset !== "auto_default")) && (
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span
+                className="rounded px-2 py-0.5 font-semibold"
+                style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                Enfoque: {job.content_focus_preset || "custom"}
+                {job.focus_strictness === "strict" ? " (Estricto)" : ""}
+              </span>
+              {job.user_focus_prompt && (
+                <span style={{ color: "var(--ink-primary)" }}>"{job.user_focus_prompt}"</span>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setTab("recommended")}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
-              tab === "recommended"
-                ? "bg-indigo-600 text-white shadow-sm"
-                : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs ${
+              tab === "recommended" ? "studio-btn-primary" : "studio-btn-secondary"
             }`}
           >
-            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-            Recomendados IA ({recommendedList.length})
+            <ListFilter className="h-3.5 w-3.5" aria-hidden="true" />
+            Recomendados ({recommendedList.length})
           </button>
           <button
             type="button"
             onClick={() => setTab("rejected")}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
-              tab === "rejected"
-                ? "bg-amber-600 text-white shadow-sm"
-                : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs ${
+              tab === "rejected" ? "studio-btn-primary" : "studio-btn-secondary"
             }`}
           >
             <LifeBuoy className="h-3.5 w-3.5" aria-hidden="true" />
@@ -182,10 +195,8 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
           <button
             type="button"
             onClick={() => setTab("blocks")}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
-              tab === "blocks"
-                ? "bg-slate-900 text-white shadow-sm"
-                : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs ${
+              tab === "blocks" ? "studio-btn-primary" : "studio-btn-secondary"
             }`}
           >
             <Layers className="h-3.5 w-3.5" aria-hidden="true" />
@@ -195,7 +206,11 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
       </div>
 
       {errorMsg && (
-        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-800">
+        <div
+          role="alert"
+          className="rounded-lg border px-3.5 py-2 text-xs font-medium"
+          style={{ backgroundColor: "var(--danger-soft)", borderColor: "var(--danger)", color: "var(--danger)" }}
+        >
           {errorMsg}
         </div>
       )}
@@ -203,7 +218,7 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
       {tab === "recommended" && (
         <div className="space-y-3">
           {recommendedList.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
+            <div className="studio-card-subtle p-6 text-center text-xs" style={{ color: "var(--ink-muted)" }}>
               No hay clips recomendados todavía. Revisa «Descartes rescatables» o propón un tema desde el «Mapa completo».
             </div>
           ) : (
@@ -217,9 +232,11 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
               return (
                 <div
                   key={cid}
-                  className={`rounded-xl border bg-white p-4 transition ${
-                    isChecked ? "border-indigo-400 ring-1 ring-indigo-200" : "border-slate-200 opacity-85"
-                  }`}
+                  className="studio-card p-4 transition"
+                  style={{
+                    borderColor: isChecked ? "var(--accent)" : "var(--border-subtle)",
+                    opacity: isChecked ? 1 : 0.85,
+                  }}
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <label className="flex flex-1 cursor-pointer items-start gap-2.5">
@@ -233,34 +250,46 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
                             title: clip.metadata?.titles?.[0] || clip.original_title || clip.slug,
                           })
                         }
-                        className="mt-1 h-4 w-4 accent-indigo-600"
+                        className="mt-1 h-4 w-4"
                       />
                       <div className="flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-bold text-slate-900">
+                          <span className="text-sm font-bold" style={{ color: "var(--ink-primary)" }}>
                             {sel?.title || clip.metadata?.titles?.[0] || clip.slug}
                           </span>
-                          <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-semibold text-indigo-800">
+                          <span
+                            className="rounded px-2 py-0.5 text-[11px] font-semibold"
+                            style={{ backgroundColor: "var(--bg-subtle)", color: "var(--ink-primary)" }}
+                          >
                             {clipTypeLabel(sel?.clip_type || clip.clip_type)}
                           </span>
-                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                          <span
+                            className="rounded px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums"
+                            style={{ backgroundColor: "var(--ok-soft)", color: "var(--ok)" }}
+                          >
                             Score {clip.score}
                           </span>
                           {clip.user_rescued && (
-                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                            <span
+                              className="rounded px-2 py-0.5 text-[11px] font-semibold"
+                              style={{ backgroundColor: "var(--warn-soft)", color: "var(--warn)" }}
+                            >
                               Rescatado/Propuesto
                             </span>
                           )}
-                          <span className="text-[11px] text-slate-500">
+                          <span className="font-mono text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
                             {formatDuration(clip.orig_start)} – {formatDuration(clip.orig_end)} (~
                             {Math.round(clip.estimated_post_cut_sec)}s)
                           </span>
                         </div>
-                        <p className="text-xs text-slate-600">{clip.summary}</p>
+                        <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>{clip.summary}</p>
                         {pkg.who_identified && (
-                          <div className="text-[11px] text-slate-500">
-                            Protagonista: <strong>{pkg.who_identified}</strong> • Comp={pkg.comprehension_score ?? "-"} •
-                            Ctx={pkg.context_clarity ?? "-"} • Res={pkg.resolution_score ?? "-"}
+                          <div className="text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                            Protagonista: <strong>{pkg.who_identified}</strong> · Comp={pkg.comprehension_score ?? "-"} ·
+                            Ctx={pkg.context_clarity ?? "-"} · Res={pkg.resolution_score ?? "-"}
+                            {pkg.user_focus_score !== undefined && (
+                              <> · Enfoque={pkg.user_focus_score}/10</>
+                            )}
                           </div>
                         )}
                       </div>
@@ -272,19 +301,21 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
                           aria-label="Formato de clip"
                           value={sel.clip_type}
                           onChange={(e) => updateSelected(cid, { clip_type: e.target.value as ClipType })}
-                          className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                          className="studio-input px-2 py-1 text-xs"
                         >
                           <option value="short_conclusive">Short Conclusivo</option>
                           <option value="short_cliffhanger">Short Cliffhanger</option>
                           <option value="medium">Vídeo Medio (5–6m)</option>
                           <option value="long">Vídeo Largo (12m)</option>
                         </select>
-                        <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 px-2 py-1">
+                        <label
+                          className="studio-card-subtle inline-flex cursor-pointer items-center gap-1 px-2 py-1"
+                        >
                           <input
                             type="checkbox"
                             checked={sel.intro_curtain_enabled}
                             onChange={(e) => updateSelected(cid, { intro_curtain_enabled: e.target.checked })}
-                            className="h-3.5 w-3.5 accent-indigo-600"
+                            className="h-3.5 w-3.5"
                           />
                           <span>Cortinilla IA</span>
                         </label>
@@ -310,7 +341,7 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
       {tab === "rejected" && (
         <div className="space-y-3">
           {rejectedList.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
+            <div className="studio-card-subtle p-6 text-center text-xs" style={{ color: "var(--ink-muted)" }}>
               El Juez Ciego no descartó ningún candidato en esta ejecución.
             </div>
           ) : (
@@ -322,28 +353,30 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
               return (
                 <div
                   key={cid}
-                  className={`rounded-xl border bg-white p-4 transition ${
-                    isSelected ? "border-amber-400 ring-1 ring-amber-200" : "border-slate-200"
-                  }`}
+                  className="studio-card p-4 transition"
+                  style={{ borderColor: isSelected ? "var(--warn)" : "var(--border-subtle)" }}
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-bold text-slate-900">{rej.title}</span>
-                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                        <span className="text-sm font-bold" style={{ color: "var(--ink-primary)" }}>{rej.title}</span>
+                        <span
+                          className="rounded px-2 py-0.5 text-[11px] font-semibold"
+                          style={{ backgroundColor: "var(--bg-subtle)", color: "var(--ink-secondary)" }}
+                        >
                           {clipTypeLabel(rej.clip_type)}
                         </span>
-                        <span className="text-[11px] text-slate-500">
+                        <span className="font-mono text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
                           {formatDuration(rej.orig_start)} – {formatDuration(rej.orig_end)}
                         </span>
                       </div>
-                      <div className="text-xs text-rose-700">
+                      <div className="text-xs" style={{ color: "var(--danger)" }}>
                         <strong>Motivo descarte:</strong> {rej.reason}
                       </div>
-                      <div className="text-[11px] text-slate-500">
-                        Comp={rej.comprehension_score ?? "-"} • Ctx={rej.context_clarity ?? "-"} • Limpieza=
-                        {rej.clean_boundaries ?? "-"} • Res={rej.resolution_score ?? "-"}
-                        {rej.story_interest_score ? ` • Interés=${rej.story_interest_score}` : ""}
+                      <div className="text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                        Comp={rej.comprehension_score ?? "-"} · Ctx={rej.context_clarity ?? "-"} · Limpieza=
+                        {rej.clean_boundaries ?? "-"} · Res={rej.resolution_score ?? "-"}
+                        {rej.story_interest_score ? ` · Interés=${rej.story_interest_score}` : ""}
                       </div>
                     </div>
                     <button
@@ -355,10 +388,8 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
                           title: rej.title,
                         })
                       }
-                      className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
-                        isSelected
-                          ? "bg-emerald-600 text-white hover:bg-emerald-700"
-                          : "border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs ${
+                        isSelected ? "studio-btn-primary" : "studio-btn-secondary"
                       }`}
                     >
                       {isSelected ? (
@@ -398,32 +429,43 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
             return (
               <div
                 key={bi}
-                className={`rounded-xl border p-3.5 text-xs ${
-                  blk.is_ad_or_promo ? "border-rose-200 bg-rose-50/40" : "border-slate-200 bg-white"
-                }`}
+                className="studio-card p-3.5 text-xs"
+                style={{
+                  borderColor: blk.is_ad_or_promo ? "var(--danger)" : "var(--border-subtle)",
+                  backgroundColor: blk.is_ad_or_promo ? "var(--danger-soft)" : "var(--bg-surface)",
+                }}
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] font-bold text-white">
+                      <span
+                        className="rounded px-1.5 py-0.5 font-mono text-[11px] font-bold"
+                        style={{ backgroundColor: "var(--ink-primary)", color: "var(--bg-surface)" }}
+                      >
                         B{bi}
                       </span>
-                      <span className="font-bold text-slate-900">{blk.tema || `Bloque ${bi}`}</span>
+                      <span className="font-bold" style={{ color: "var(--ink-primary)" }}>{blk.tema || `Bloque ${bi}`}</span>
                       {blk.interes_general != null && (
-                        <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-semibold text-indigo-800">
+                        <span
+                          className="rounded px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums"
+                          style={{ backgroundColor: "var(--bg-subtle)", color: "var(--ink-primary)" }}
+                        >
                           Interés {blk.interes_general}/100
                         </span>
                       )}
                       {blk.is_ad_or_promo && (
-                        <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
+                        <span
+                          className="rounded px-2 py-0.5 text-[11px] font-semibold"
+                          style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
+                        >
                           Promo / Meta
                         </span>
                       )}
-                      <span className="text-[11px] text-slate-500">
+                      <span className="font-mono text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
                         {formatDuration(stSec)} – {formatDuration(enSec)}
                       </span>
                     </div>
-                    {blk.resumen_breve && <p className="text-slate-600">{blk.resumen_breve}</p>}
+                    {blk.resumen_breve && <p style={{ color: "var(--ink-secondary)" }}>{blk.resumen_breve}</p>}
                   </div>
 
                   <div className="flex items-center gap-2">
@@ -433,7 +475,7 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
                       onChange={(e) =>
                         setProposeTypeByBlock((prev) => ({ ...prev, [bi]: e.target.value as ClipType }))
                       }
-                      className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                      className="studio-input px-2 py-1 text-xs"
                     >
                       <option value="short_conclusive">Short Conclusivo</option>
                       <option value="short_cliffhanger">Short Cliffhanger</option>
@@ -443,7 +485,7 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
                       type="button"
                       disabled={busy}
                       onClick={() => handleProposeFromBlock(bi)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                      className="studio-btn-primary inline-flex items-center gap-1 px-2.5 py-1.5 text-xs"
                     >
                       {busy ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -468,13 +510,13 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
         </div>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-indigo-200 pt-3">
-        <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3" style={{ borderColor: "var(--border-subtle)" }}>
+        <label className="flex cursor-pointer items-center gap-2 text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
           <input
             type="checkbox"
             checked={pauseBeforeRender}
             onChange={(e) => setPauseBeforeRender(e.target.checked)}
-            className="h-4 w-4 accent-indigo-600"
+            className="h-4 w-4"
           />
           <span>Pausar también antes de renderizar (para editar imágenes/subtítulos en Fase 4)</span>
         </label>
@@ -483,7 +525,7 @@ export function TopicSelectionPanel({ job, onJobUpdated, onAnnounce }: TopicSele
           type="button"
           disabled={submitting || selectedList.length === 0}
           onClick={handleConfirm}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50"
+          className="studio-btn-primary inline-flex items-center gap-1.5 px-5 py-2.5 text-xs"
         >
           {submitting ? (
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />

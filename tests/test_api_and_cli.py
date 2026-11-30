@@ -64,8 +64,50 @@ def test_fastapi_endpoints_lifecycle() -> None:
 
         r_root = client.get("/")
         assert r_root.status_code == 200
-        assert "PodcastForge Studio" in r_root.text
+        assert "Automatizar.ai" in r_root.text
         assert "text/html" in r_root.headers.get("content-type", "")
+
+        # Telemetry, analytics summary, global logs, settings, and project watchers
+        r_tel = client.get("/api/system/telemetry")
+        assert r_tel.status_code == 200
+        tel_data = r_tel.json()
+        assert "system_cpu_pct" in tel_data
+        assert "per_profile_cpu" in tel_data
+        assert "queue" in tel_data
+
+        r_ana = client.get("/api/analytics/summary?days=30")
+        assert r_ana.status_code == 200
+        ana_data = r_ana.json()
+        assert set(ana_data["rates"].keys()) == {"hour", "podcast", "day", "month", "year"}
+        assert "by_model" in ana_data and "by_phase" in ana_data
+
+        r_glogs = client.get("/api/logs/global?limit=50")
+        assert r_glogs.status_code == 200
+        assert "events" in r_glogs.json()
+
+        r_set = client.get("/api/settings")
+        assert r_set.status_code == 200
+        set_data = r_set.json()
+        assert "openrouter_api_key" not in set_data
+        assert "max_concurrent_jobs" in set_data
+
+        r_watchers = client.get("/api/watchers")
+        assert r_watchers.status_code == 200
+        assert "ejemplo_podcast" in r_watchers.json()
+
+        # Verify extended PodcasterProfile fields persist cleanly
+        r_dup3 = client.post("/api/profiles/ejemplo_podcast/duplicate", json={"new_name": "Canal Historias Test"})
+        assert r_dup3.status_code == 200
+        p3 = r_dup3.json()
+        p3["channel_users"] = ["@historias_oficial", "Elena"]
+        p3["platforms"] = ["YouTube", "Spotify", "iVoox"]
+        p3["focus_topics"] = ["Biografías", "Lugares"]
+        r_put3 = client.put(f"/api/profiles/{p3['id']}", json=p3)
+        assert r_put3.status_code == 200
+        saved_p3 = r_put3.json()
+        assert saved_p3["channel_users"] == ["@historias_oficial", "Elena"]
+        assert saved_p3["focus_topics"] == ["Biografías", "Lugares"]
+        client.delete(f"/api/profiles/{p3['id']}")
 
 
 def test_semi_auto_pause_select_propose_and_source_audio(tmp_path, monkeypatch) -> None:

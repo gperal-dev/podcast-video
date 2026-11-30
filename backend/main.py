@@ -12,9 +12,11 @@ from fastapi.staticfiles import StaticFiles
 from backend.api.routes_jobs import router as jobs_router
 from backend.api.routes_media import router as media_router
 from backend.api.routes_profiles import router as profiles_router
+from backend.api.routes_system import router as system_router
 from backend.config import get_settings
 from backend.core.diagnostics import get_quick_system_status, run_full_doctor
 from backend.core.pipeline import JobManager
+from backend.core.telemetry import SystemTelemetryMonitor
 from backend.core.watcher import FolderWatcher
 
 
@@ -25,11 +27,16 @@ async def lifespan(app: FastAPI):
     jm = JobManager(settings)
     jm.recover_orphaned_jobs()
     watcher = FolderWatcher(jm, settings)
+    watcher.restore_enabled_watchers()
+    telemetry = SystemTelemetryMonitor(jm)
+    telemetry.start()
     app.state.job_manager = jm
     app.state.watcher = watcher
+    app.state.telemetry = telemetry
     try:
         yield
     finally:
+        telemetry.stop()
         watcher.stop()
 
 
@@ -61,6 +68,7 @@ def system_doctor(test_apis: bool = False) -> dict:
 app.include_router(profiles_router)
 app.include_router(jobs_router)
 app.include_router(media_router)
+app.include_router(system_router)
 
 
 # Serve built Vite React frontend if compiled

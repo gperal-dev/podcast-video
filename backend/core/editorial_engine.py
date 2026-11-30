@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import re
+import threading
 import time
 import unicodedata
 import uuid
@@ -40,6 +42,8 @@ def make_slug(text: str, max_len: int = 42) -> str:
 
 def format_output_filename(score: int, clip_type: ClipType, title: str) -> str:
     """Format output filename with score prefix, clip type, and title slug."""
+    if clip_type == "full_content":
+        return f"{make_slug(title, max_len=56)}.mp4"
     return f"{int(score):02d}_{clip_type}_{make_slug(title)}.mp4"
 
 
@@ -69,7 +73,7 @@ _ORPHAN_START_WORDS: frozenset[str] = frozenset(
 
 
 def _clean_trailing_hook_words(text: str) -> str:
-    """Ensure short screen hooks never end mid-phrase on a hanging Spanish article/preposition."""
+    """Ensure short screen hooks never end mid-phrase on dangling words or truncated '¿...' questions."""
     words = (text or "").strip().split()
     while len(words) > 2:
         norm = _strip_accents_lower(re.sub(r"[^\wáéíóúüñ]", "", words[-1]))
@@ -77,7 +81,14 @@ def _clean_trailing_hook_words(text: str) -> str:
             words.pop()
         else:
             break
-    return " ".join(words).rstrip(",;:")
+    out = " ".join(words).rstrip(",;:")
+    if "¿" in out and "?" not in out:
+        pre = out.split("¿", 1)[0].strip().rstrip(":,;—–-")
+        if len(pre.split()) >= 2:
+            out = pre
+        else:
+            out = out.rstrip(".,;:") + "?"
+    return out
 
 
 def _trim_intro_cleanly(text: str, max_words: int = 26) -> str:
@@ -144,6 +155,18 @@ def _compute_music_breaks(
                     breaks[sentences[i].id] = round(ns_e - ns_s, 1)
                     break
     return breaks
+
+
+def compute_adaptive_block_sec(total_duration_sec: float) -> float:
+    """Compute adaptive block window duration (seconds) scaling cleanly from short pods to 6-12h+ marathons."""
+    dur = max(0.0, float(total_duration_sec))
+    if dur < 1500.0:
+        return 120.0
+    if dur < 10800.0:
+        return 300.0
+    if dur < 21600.0:
+        return 420.0
+    return 600.0
 
 
 def build_time_blocks(
@@ -934,14 +957,204 @@ def _resolve_adaptive_windows(
     return med_win, long_win, eff_med, eff_long, warnings
 
 
-def _profile_editorial_context(profile: PodcasterProfile) -> str:
-    return (
-        f"Podcast: {profile.podcast_name}\n"
-        f"Plataforma principal: {profile.target_platform}\n"
-        f"Nicho: {profile.niche_description or 'General'}\n"
-        f"Tono del programa: {profile.show_tone}\n"
-        f"Criterios virales del podcaster: {profile.editorial_instructions}"
+_DEFAULT_EDITORIAL_BOILERPLATE_PREFIXES: tuple[str, ...] = (
+    "prioriza confesiones personales",
+    "prioriza historias memorables",
+    "busca momentos con ganchos fuertes al inicio",
+)
+
+
+@dataclass
+class EditorialBrief:
+    """Resolved user-first editorial steering brief combining profile defaults and job overrides."""
+
+    preset: str = "auto_default"
+    user_prompt: str = ""
+    strictness: str = "prefer"
+    has_custom_focus: bool = False
+    focus_topics: tuple[str, ...] = ()
+    profile_instructions: str = ""
+    show_tone: str = ""
+
+    @property
+    def is_strict(self) -> bool:
+        return bool(self.has_custom_focus and self.strictness == "strict")
+
+    @property
+    def has_user_focus(self) -> bool:
+        return self.has_custom_focus
+
+    @property
+    def focus_prompt(self) -> str:
+        return self.user_prompt
+
+    def prompt_block(self) -> str:
+        return self.format_directive_block()
+
+    def selection_focus_hint(self) -> str:
+        return self.summary_label()
+
+    def summary_label(self) -> str:
+        if not self.has_custom_focus:
+            return "Automático por defecto (historias memorables y ganchos)"
+        parts: list[str] = []
+        if self.preset and self.preset != "auto_default":
+            parts.append(self.preset)
+        if self.user_prompt:
+            parts.append(self.user_prompt)
+        elif self.focus_topics:
+            parts.append(", ".join(self.focus_topics))
+        elif self.profile_instructions:
+            parts.append(self.profile_instructions[:120])
+        return " | ".join(parts) or "Enfoque personalizado"
+
+    def format_directive_block(self) -> str:
+        if not self.has_custom_focus:
+            return (
+                "CRITERIO EDITORIAL POR DEFECTO (sin directriz específica del usuario):\n"
+                "- Prioriza historias memorables, giros narrativos inesperados, dilemas humanos, datos contraintuitivos y momentos con gancho claro."
+            )
+
+        preset_hints = {
+            "humor_jokes": (
+                "OBJETIVO HUMOR / CHISTES: Busca momentos genuinamente graciosos, bromas entre tertulianos, chistes con planteamiento + remate (setup + punchline), "
+                "salidas espontáneas o anécdotas cómicas. Incluye el setup completo antes del remate y deja la reacción/risa final; NO cortes antes del remate ni exijas dramatismo serio."
+            ),
+            "specific_topic": (
+                "OBJETIVO TEMA ESPECÍFICO: Extrae EXCLUSIVAMENTE los tramos que traten directamente sobre el tema o concepto solicitado por el usuario, "
+                "con explicaciones completas y autocontenidas."
+            ),
+            "autobiography_stories": (
+                "OBJETIVO HISTORIAS AUTOBIOGRÁFICAS: Prioriza vivencias personales reales, anécdotas en primera persona, aprendizajes vitales y etapas concretas del protagonista/invitado."
+            ),
+            "educational_insights": (
+                "OBJETIVO CONSEJOS PRÁCTICOS / DIDÁCTICO: Prioriza explicaciones paso a paso, frameworks accionables, errores comunes y lecciones claras aplicables."
+            ),
+            "debate_opinions": (
+                "OBJETIVO DEBATES Y OPINIONES: Prioriza intercambios de puntos de vista, argumentos sólidos, contrastes entre hablantes y tesis bien defendidas."
+            ),
+            "custom": (
+                "OBJETIVO PERSONALIZADO DEL USUARIO: Adapta completamente la selección, estructura y tono a la instrucción literal del usuario."
+            ),
+        }
+        lines = [
+            "REGLA #1 PRIORITARIA — INTENCIÓN EDITORIAL DEL USUARIO (ANULA HEURÍSTICAS GENÉRICAS DE DRAMATISMO):"
+        ]
+        if self.preset in preset_hints:
+            lines.append(f"- {preset_hints[self.preset]}")
+        if self.user_prompt:
+            lines.append(f"- INSTRUCCIÓN EXACTA DEL USUARIO: \"{self.user_prompt}\"")
+        if self.focus_topics:
+            lines.append(f"- Temas prioritarios configurados: {', '.join(self.focus_topics)}")
+        if self.profile_instructions and self.profile_instructions.lower() != self.user_prompt.lower():
+            lines.append(f"- Criterios del perfil: {self.profile_instructions}")
+        if self.is_strict:
+            lines.append(
+                "- MODO ESTRICTO ACTIVADO: Rechaza o ignora cualquier tramo que NO cumpla esta directriz. "
+                "Es preferible devolver MENOS clips (o incluso 0 si no hay material válido) antes que meter relleno fuera de enfoque."
+            )
+        else:
+            lines.append(
+                "- MODO PRIORIZAR: Da prioridad absoluta a lo que encaje con este enfoque; solo completa con otros momentos excelentes si escasea material específico."
+            )
+        return "\n".join(lines)
+
+    def format_audit_focus_rule(self) -> str:
+        if not self.has_custom_focus:
+            return ""
+        strict_note = (
+            "Si el clip NO cumple este enfoque, marca `matches_user_focus: false` y `user_focus_score` <= 4 (se rechazará aunque sea entretenido)."
+            if self.is_strict
+            else "Evalúa con rigor `matches_user_focus` y `user_focus_score` (1-10) según cuánto respeta la petición del usuario."
+        )
+        return (
+            "\nEVALUACIÓN OBLIGATORIA DE ENFOQUE DEL USUARIO:\n"
+            f"- El usuario pidió específicamente: {self.summary_label()}.\n"
+            "- IMPORTANTE: NO penalices `story_interest_score` ni `hook_strength` por falta de 'dramatismo épico' si el clip cumple el tono pedido "
+            "(por ejemplo, si pidió chistes/humor, un buen momento cómico o absurdo vale 8-10 aunque no sea dramático; si pidió consejos técnicos, la claridad vale 8-10).\n"
+            f"- {strict_note}\n"
+        )
+
+    def format_visual_mood_hint(self) -> str:
+        low = f"{self.preset} {self.user_prompt} {' '.join(self.focus_topics)} {self.profile_instructions}".lower()
+        if self.preset == "humor_jokes" or any(k in low for k in ("chiste", "humor", "gracios", "comedia", "risa", "chorrada")):
+            return "dinámico, expresivo, cercano, ligero y con ritmo cómico (evita solemnidad oscura de documental)"
+        if self.preset == "autobiography_stories" or "autobiograf" in low:
+            return "cálido, humano, evocador y biográfico"
+        if self.preset == "educational_insights" or any(k in low for k in ("consejo", "tutorial", "técnic", "educa", "explicaci")):
+            return "limpio, moderno, claro y didáctico"
+        if self.preset == "debate_opinions" or "debate" in low:
+            return "periodístico, ágil, de contraste y conversación"
+        if self.has_custom_focus:
+            return f"coherente con el enfoque '{self.summary_label()}' y tono '{self.show_tone or 'natural'}'"
+        return "cinematográfico acorde al tema real del episodio"
+
+
+def resolve_editorial_brief(
+    profile: Optional[PodcasterProfile] = None,
+    user_focus_prompt: Optional[str] = None,
+    content_focus_preset: Optional[str] = None,
+    focus_strictness: Optional[str] = None,
+) -> EditorialBrief:
+    """Resolve effective editorial steering brief from per-episode overrides and profile settings."""
+    job_prompt = str(user_focus_prompt or "").strip()
+    job_preset = str(content_focus_preset or "").strip()
+    job_strict = str(focus_strictness or "").strip()
+
+    prof_prompt = str(getattr(profile, "user_focus_prompt", "") or "").strip() if profile else ""
+    prof_preset = str(getattr(profile, "content_focus_preset", "auto_default") or "auto_default").strip() if profile else "auto_default"
+    prof_strict = str(getattr(profile, "focus_strictness", "prefer") or "prefer").strip() if profile else "prefer"
+    prof_topics = tuple(str(t).strip() for t in (getattr(profile, "focus_topics", []) or []) if str(t).strip()) if profile else ()
+    prof_instr = str(getattr(profile, "editorial_instructions", "") or "").strip() if profile else ""
+    prof_tone = str(getattr(profile, "show_tone", "") or "").strip() if profile else ""
+
+    eff_prompt = job_prompt or prof_prompt
+    eff_preset = job_preset if (job_preset and job_preset != "auto_default") else prof_preset
+    if eff_prompt and (not eff_preset or eff_preset == "auto_default"):
+        eff_preset = "custom"
+    eff_strict = job_strict if job_strict in ("prefer", "strict") else (prof_strict if prof_strict in ("prefer", "strict") else "prefer")
+
+    low_instr = prof_instr.lower()
+    is_boilerplate = (not prof_instr) or any(low_instr.startswith(p) for p in _DEFAULT_EDITORIAL_BOILERPLATE_PREFIXES)
+    has_profile_custom = bool(prof_topics) or (not is_boilerplate)
+    has_custom = bool(eff_prompt) or (eff_preset not in ("", "auto_default")) or has_profile_custom
+
+    if not eff_preset:
+        eff_preset = "auto_default"
+
+    return EditorialBrief(
+        preset=eff_preset,
+        user_prompt=eff_prompt,
+        strictness=eff_strict,
+        has_custom_focus=has_custom,
+        focus_topics=prof_topics,
+        profile_instructions="" if is_boilerplate else prof_instr,
+        show_tone=prof_tone,
     )
+
+
+def _profile_editorial_context(
+    profile: PodcasterProfile,
+    editorial_brief: Optional[EditorialBrief] = None,
+) -> str:
+    platforms_str = ", ".join(profile.platforms) if profile.platforms else profile.target_platform
+    is_cc = getattr(profile, "project_type", "podcast_repurposing") == "content_creation"
+    lines = [
+        f"Canal / Marca: {profile.podcast_name}" if is_cc else f"Podcast: {profile.podcast_name}",
+        f"Plataforma principal: {platforms_str}",
+        f"Nicho: {profile.niche_description or 'General'}",
+    ]
+    if profile.focus_topics:
+        lines.append(f"Enfoque temático prioritario del proyecto: {', '.join(profile.focus_topics)}")
+    lines.append(f"Tono del contenido: {profile.show_tone}" if is_cc else f"Tono del programa: {profile.show_tone}")
+    lines.append(
+        f"Instrucciones creativas: {profile.editorial_instructions}"
+        if is_cc
+        else f"Criterios editoriales del podcaster: {profile.editorial_instructions}"
+    )
+    if editorial_brief is not None and editorial_brief.has_custom_focus:
+        lines.append(editorial_brief.format_directive_block())
+    return "\n".join(lines)
 
 
 def _normalize_sid(raw_val: Any, id_to_idx: dict[str, int]) -> str:
@@ -989,19 +1202,22 @@ def extract_episode_glossary_and_bible(
     profile: PodcasterProfile,
     llm: OpenRouterClient,
     blacklisted_indices: Optional[set[int]] = None,
+    editorial_brief: Optional[EditorialBrief] = None,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     """Extract grounded episode proper nouns glossary and Visual Bible, ignoring ad/promo segments."""
+    brief = editorial_brief or resolve_editorial_brief(profile)
     blocked = blacklisted_indices or set()
     clean_sents = [s for i, s in enumerate(sentences) if i not in blocked]
     if not clean_sents:
         clean_sents = list(sentences)
 
-    if len(clean_sents) <= 180:
+    if len(clean_sents) <= 220:
         sample_sents = clean_sents
     else:
-        # Evenly sample ~180 sentences across opening, quartiles, middle, and ending so mid-episode distortions are caught
-        target_n = 180
-        step = (len(clean_sents) - 1) / float(target_n - 1)
+        # Evenly sample across full episode (scales to 6-12h+ marathons) so mid/late-episode terms are covered
+        clean_blocks = [m for m in block_map if not m.get("is_ad_or_promo")] or block_map
+        target_n = min(320, max(180, len(clean_blocks) * 4))
+        step = (len(clean_sents) - 1) / float(max(1, target_n - 1))
         idxs = sorted({min(len(clean_sents) - 1, int(round(k * step))) for k in range(target_n)})
         sample_sents = [clean_sents[i] for i in idxs]
 
@@ -1013,16 +1229,16 @@ def extract_episode_glossary_and_bible(
     clean_blocks = [m for m in block_map if not m.get("is_ad_or_promo")] or block_map
     map_summary = "\n".join(
         f"- Bloque {m.get('block_index')}: {m.get('tema', '')} ({m.get('resumen_breve', '')})"
-        for m in clean_blocks[:32]
+        for m in clean_blocks
     )
 
     sys_prompt = (
-        "Eres lingüista forense, historiador/especialista de dominio y director creativo de documentales. "
+        "Eres lingüista forense, especialista de dominio y director creativo visual de podcasts. "
         "Tu misión doble es:\n"
         "1. Detectar nombres propios reales, siglas, lugares, modelos y términos técnicos mal transcritos fonéticamente por Whisper "
         "en ESTE episodio concreto (cuando el ASR escribe fonéticamente un nombre real o término extranjero/técnico) "
         "y construir un glosario limpio de corrección.\n"
-        "2. Definir la Biblia Visual y la columna vertebral narrativa ('narrative_spine') de ESTE episodio.\n\n"
+        "2. Definir la Biblia Visual y la columna vertebral narrativa ('narrative_spine') de ESTE episodio respetando el enfoque pedido por el usuario.\n\n"
         "REGLAS CRÍTICAS ANTI-ALUCINACIÓN:\n"
         "- Cada clave de 'glossary' DEBE aparecer LITERALMENTE en la transcripción proporcionada abajo.\n"
         "- PROHIBIDO inventar términos, copiar ejemplos externos o añadir personajes/lugares que no pertenezcan a este episodio.\n"
@@ -1032,8 +1248,9 @@ def extract_episode_glossary_and_bible(
         "Responde exclusivamente en JSON válido."
     )
     usr_prompt = (
-        f"{_profile_editorial_context(profile)}\n"
-        f"Tono visual deseado por el perfil: {profile.visual.visual_tone}\n\n"
+        f"{_profile_editorial_context(profile, brief)}\n"
+        f"Tono visual deseado por el perfil: {profile.visual.visual_tone}\n"
+        f"Ambiente visual recomendado según enfoque: {brief.format_visual_mood_hint()}\n\n"
         f"RESUMEN DE BLOQUES:\n{map_summary or 'Episodio corto'}\n\n"
         f"MUESTRA AMPLIA DE TRANSCRIPCIÓN (SIN ANUNCIOS):\n{_format_sentences_block(sample_sents)}\n\n"
         "Devuelve JSON exactamente con:\n"
@@ -1106,6 +1323,8 @@ def extract_episode_glossary_and_bible(
         elif len(fb_q.split()) > 4:
             fb_q = " ".join(fb_q.split()[:4])
         bible["fallback_query"] = fb_q
+        bible["user_focus_directive"] = brief.summary_label() if brief.has_custom_focus else ""
+        bible["visual_mood"] = brief.format_visual_mood_hint()
         return glossary, bible
     except Exception:
         return {}, {
@@ -1119,6 +1338,8 @@ def extract_episode_glossary_and_bible(
             "forbidden_anachronisms": [],
             "concrete_filmable_motifs": [],
             "fallback_query": "cinematic atmospheric scene",
+            "user_focus_directive": brief.summary_label() if brief.has_custom_focus else "",
+            "visual_mood": brief.format_visual_mood_hint(),
         }
 
 
@@ -1237,7 +1458,17 @@ def apply_glossary_to_sentences(
                     rep_words = right_phrase.split()
                     if out_toks and len(rep_words) >= 2:
                         prev_norm = _normalize_glossary_token(out_toks[-1])
-                        if prev_norm and _normalize_glossary_token(rep_words[0]) == prev_norm:
+                        first_rep_norm = _normalize_glossary_token(rep_words[0])
+                        _leading_articles = {"el", "la", "los", "las"}
+                        if (
+                            prev_norm
+                            and not out_toks[-1].strip().endswith((".", "!", "?", ","))
+                            and (
+                                first_rep_norm == prev_norm
+                                or (prev_norm in _leading_articles and first_rep_norm in _leading_articles)
+                            )
+                        ):
+                            out_toks[-1] = rep_words[0]
                             rep_words = rep_words[1:]
                     if rep_words:
                         if lead and not rep_words[0].startswith(lead):
@@ -1264,7 +1495,9 @@ def _map_single_block_batch(
     profile: PodcasterProfile,
     batch_blocks: list[dict[str, Any]],
     show_speakers: bool = False,
+    editorial_brief: Optional[EditorialBrief] = None,
 ) -> list[dict[str, Any]]:
+    brief = editorial_brief or resolve_editorial_brief(profile)
     blocks_text = []
     for b in batch_blocks:
         blocks_text.append(
@@ -1273,29 +1506,38 @@ def _map_single_block_batch(
             + _format_sentences_block(b["sentences"], show_speakers=show_speakers, include_durations=True)
         )
 
+    focus_fields = (
+        '- relevancia_enfoque_usuario (int 0-10: qué tanto encaja este bloque con la petición editorial exacta del usuario)\n'
+        '- motivo_enfoque (string breve explicando qué aparece aquí respecto al enfoque pedido, o "" si es 0)\n'
+        if brief.has_custom_focus
+        else ""
+    )
+
     sys_prompt = (
-        "Eres un Analista Editorial y Showrunner experto en estructura narrativa de podcasts y documentales. "
+        "Eres un Analista Editorial y Showrunner experto en estructura temática de podcasts. "
         "Para cada bloque de transcripción:\n"
-        "1. Identifica el tema concreto, si continúa la historia del bloque anterior y si introduce por primera vez "
-        "a un protagonista, lugar o problema clave (`introduces_context`).\n"
+        "1. Identifica el tema concreto, si continúa la historia del bloque anterior, si introduce por primera vez "
+        "a un protagonista, lugar o problema clave (`introduces_context`), y en qué frases exactas `[S####]` cambia de tema (`topic_change_sentence_ids`).\n"
         "2. Marca con precisión quirúrgica los rangos exactos `[S####..S####]` que son anuncios, cuñas publicitarias, "
         "venta de episodios de pago, saludos largos al público o despedidas finales.\n"
         "3. Evalúa el potencial real para vídeo corto con intriga (`potencial_cliffhanger`) y para vídeo corto conclusivo (`potencial_conclusivo`).\n"
         "Nunca calcules tiempos; usa únicamente el `block_index` y los IDs `[S####]` indicados. Responde estrictamente en JSON con la clave 'blocks'."
     )
     usr_prompt = (
-        f"{_profile_editorial_context(profile)}\n\n"
+        f"{_profile_editorial_context(profile, brief)}\n\n"
         "Para cada bloque devuelve un objeto JSON con:\n"
         "- block_index (int)\n"
-        "- tema (string corto y específico, ej. 'Fallo del carburador del Spitfire' en vez de 'Historia')\n"
+        "- tema (string corto y específico propio del contenido real de ese bloque, evitando etiquetas genéricas de una sola palabra)\n"
         "- continua_tema_anterior (boolean)\n"
         "- introduces_context (boolean: true si este bloque presenta por primera vez al protagonista, época o premisa del episodio)\n"
+        "- topic_change_sentence_ids (lista de IDs [\"S...\"] donde ocurre una transición real de tema dentro del bloque; [] si todo el bloque sigue un único tema)\n"
         "- is_ad_or_promo (boolean: true solo si TODO o casi todo el bloque es publicidad, promo de pago o despedida)\n"
         '- excluded_ranges (lista de objetos {"start_sentence_id": "S...", "end_sentence_id": "S...", "reason": "ad|promo|greeting|outro"} '
         "marcando exactamente qué frases dentro del bloque son anuncios, cuñas, venta de episodios de pago, saludos de bienvenida o despedidas finales; lista vacía [] si no hay)\n"
         "- interes_general (int 1-10)\n"
         "- potencial_cliffhanger (int 1-10: alto si hay conflicto/tensión/misterio fuerte cuyo desenlace llega más tarde)\n"
-        "- potencial_conclusivo (int 1-10: alto si contiene una mini-historia completa, dato contraintuitivo con explicación o pregunta-respuesta con remate real)\n"
+        "- potencial_conclusivo (int 1-10: alto si contiene una mini-historia completa, chiste/anécdota cerrada, dato contraintuitivo con explicación o pregunta-respuesta con remate real)\n"
+        f"{focus_fields}"
         "- resumen_breve (1-2 frases precisas indicando nombres, hechos y si la historia cierra dentro del bloque o sigue después)\n\n"
         + "\n\n".join(blocks_text)
     )
@@ -1310,13 +1552,13 @@ def _parse_raw_spans(
     blacklisted_indices: Optional[set[int]] = None,
     allow_payoff_role: bool = True,
 ) -> list[tuple[int, int, str]]:
-    """Extract optional leading cold_open_hook + up to 4 chronological spans, stripping ads & dropped digressions."""
+    """Extract optional leading cold_open_hook + cohesive chronological spans, stripping ads & dropped digressions."""
     raw_spans = raw.get("spans")
     cold_open: Optional[tuple[int, int]] = None
     chrono_raw: list[tuple[int, int, str]] = []
     valid_roles = {"context_intro", "question", "core", "payoff", "cold_open_hook"}
     if isinstance(raw_spans, list) and raw_spans:
-        for sp in raw_spans[:5]:
+        for sp in raw_spans[:14]:
             if not isinstance(sp, dict):
                 continue
             sid = _normalize_sid(sp.get("start_sentence_id"), id_to_idx)
@@ -1401,11 +1643,11 @@ def _parse_raw_spans(
                 merged[-1] = (ps, max(pe, ei), keep_role)
             else:
                 merged.append((si, ei, role))
-        if len(merged) > 8:
+        if len(merged) > 12:
             if merged[-1][2] == "payoff":
-                merged = [*merged[:7], merged[-1]]
+                merged = [*merged[:11], merged[-1]]
             else:
-                merged = merged[:8]
+                merged = merged[:12]
 
     if clean_cold is None:
         return merged
@@ -1437,9 +1679,9 @@ def _parse_raw_spans(
             first_s, first_e, first_role = trimmed_chrono[0]
             trimmed_chrono[0] = (co_s, first_e, "core" if first_role == "core" else first_role)
             return trimmed_chrono
-        return [(co_s, co_e, "cold_open_hook"), *trimmed_chrono[:7]]
+        return [(co_s, co_e, "cold_open_hook"), *trimmed_chrono[:11]]
 
-    return [(co_s, co_e, "cold_open_hook"), *trimmed_chrono[:8]]
+    return [(co_s, co_e, "cold_open_hook"), *trimmed_chrono[:12]]
 
 
 def _build_candidate_from_spans(
@@ -1811,9 +2053,10 @@ def _run_cold_viewer_test(
     id_to_idx: dict[str, int],
     llm: OpenRouterClient,
     show_speakers: bool = False,
-    model_role: Literal["editorial", "editorial_strong"] = "editorial",
+    model_role: Literal["editorial", "editorial_strong", "auditor"] = "editorial",
     visual_bible: Optional[dict[str, Any]] = None,
     include_intro_curtain: bool = False,
+    editorial_brief: Optional[EditorialBrief] = None,
 ) -> dict[str, Any]:
     """Evaluate ONLY the literal spoken script as heard by a cold viewer with zero episode context."""
     blind_script, _ = _format_candidate_script(
@@ -1841,7 +2084,7 @@ def _run_cold_viewer_test(
         if len(preview_toks) >= 14 and tok.rstrip("\"'”’").endswith((".", "?", "!")):
             break
     if preview_toks and not preview_toks[-1].rstrip("\"'”’").endswith((".", "?", "!")):
-        opening_preview = (" ".join(all_open_toks[:28]) + "...").strip()
+        opening_preview = (" ".join(all_open_toks[:30]) + "...").strip()
     else:
         opening_preview = " ".join(preview_toks).strip()
 
@@ -1850,28 +2093,35 @@ def _run_cold_viewer_test(
         "En short_cliffhanger: `resolution_answered` es true SOLO si el misterio/pregunta central queda 100% claro "
         "y corta en una idea/oración completa justo en el pico de intriga (sin revelar la solución ni cortar a mitad de frase)."
         if is_cliff
-        else "En vídeos conclusivos (short_conclusive/medium/long): `resolution_answered` es true si la respuesta, solución o conclusión principal aparece explícitamente en este guion literal."
+        else "En vídeos conclusivos (short_conclusive/medium/long): `resolution_answered` es true si la respuesta, solución, remate o conclusión principal aparece explícitamente en este guion literal."
     )
     missing_data_rule = (
         "Si un dato (quién es, qué ocurre, cuándo/dónde o cuál es la incógnita) NO está dicho en el guion, debes escribir 'DESCONOCIDO'. "
         "En un cliffhanger NO debe revelarse la solución final (`has_spoiler`=true si ya la revela)."
         if is_cliff
-        else "Si un dato (quién es, qué pasa, cuándo/dónde, o la conclusión) NO está dicho en el guion, debes escribir 'DESCONOCIDO'."
+        else "Si un dato (quién es, qué pasa, cuándo/dónde, o la conclusión/remate) NO está dicho en el guion, debes escribir 'DESCONOCIDO'."
     )
     intro_rule = (
         "\nREGLA DE CORTINILLA COMBINADA ([INTRO IA] + [AUDIO PODCAST]):\n"
         "- El espectador escucha PRIMERO el texto de `[INTRO IA]` y acto seguido `[AUDIO PODCAST]`.\n"
-        "- Si `[INTRO IA]` ya nombra explícitamente al protagonista (`who`), época/lugar y problema (`what_and_context`), "
-        "entonces pronombres o referencias iniciales en `[AUDIO PODCAST]` como 'ella', 'él', 'esta mujer', 'este hombre', 'este invento' o 'esto' "
-        "QUEDAN COMPLETAMENTE RESUELTOS por la cortinilla: NO los marques en `orphan_or_meta_refs`, NO pongas `who=DESCONOCIDO` ni penalices `context_clarity`.\n"
+        "- Si `[INTRO IA]` ya nombra explícitamente al protagonista (`who`), época/lugar/ámbito y problema (`what_and_context`), "
+        "entonces pronombres o referencias demostrativas iniciales en `[AUDIO PODCAST]` como 'él', 'ella', 'eso', 'este caso', 'esta decisión' o equivalentes "
+        "QUEDAN COMPLETAMENTE RESUELTOS por la cortinilla: NO los marques en `unresolved_opening_references` ni en `orphan_or_meta_refs`, NO pongas `who=DESCONOCIDO` ni penalices `context_clarity`.\n"
         "- SOLO marca `orphan_or_meta_refs` si hay referencias reales al podcast completo ('en este programa', 'como decíamos antes', 'Patreon', 'esta santa casa') o un sujeto totalmente distinto sin presentar.\n"
         if has_intro_curtain
         else ""
     )
+    focus_rule = editorial_brief.format_audit_focus_rule() if editorial_brief else ""
+    focus_schema_lines = (
+        '  "matches_user_focus": true/false (true si este clip cumple claramente lo que pidió el usuario),\n'
+        '  "user_focus_score": 1-10 (qué tan bien responde al enfoque pedido por el usuario),\n'
+        if (editorial_brief and editorial_brief.has_custom_focus)
+        else ""
+    )
     resolution_schema_line = (
-        '  "resolution_answered": true/false (true si la incógnita/tensión queda clara y corta en idea completa ANTES de revelar la solución; NO exige respuesta final),\n'
+        '  "resolution_answered": true/false (true si la incógnita, tensión o dilema central queda planteado con total claridad y cierra en idea completa ANTES de revelar la solución; NO exige respuesta final),\n'
         if is_cliff
-        else '  "resolution_answered": true/false (true si el guion incluye la respuesta, explicación o conclusión real),\n'
+        else '  "resolution_answered": true/false (true si el guion responde claramente la pregunta central o completa la idea/remate/conclusión con sentido pleno),\n'
     )
     spoiler_schema_line = (
         '  "has_spoiler": true/false (true si la intro o guion destripa la solución final en un cliffhanger),\n'
@@ -1882,53 +2132,59 @@ def _run_cold_viewer_test(
     sys_prompt = (
         "Eres un espectador frío y Director de Montaje Ciego que NO conoce este podcast ni ha visto el episodio completo.\n"
         "Evalúas EXCLUSIVAMENTE el guion literal que vas a leer, como un vídeo independiente vertical u horizontal.\n"
-        "Tu objetivo NO es descartar buenas historias por gusto, sino diagnosticar con precisión quirúrgica:\n"
-        "1) Qué entiende exactamente un espectador nuevo que entra sin haber visto el podcast.\n"
-        "2) Si cada [EMPALME #k] interno fluye con sentido causal.\n"
-        "3) Qué operación concreta de edición profesional (`trim_start`, `trim_end`, `extend_end_to_payoff`, `prune_digression`, "
-        "`add_context_intro_span`, `reorder_cold_open_hook`, `add_ai_intro_curtain`, `fix_splice`) convertiría este borrador en un vídeo redondo.\n\n"
+        "Tu protocolo estricto de análisis en dos pasos es:\n"
+        "PASO 1 (PRIMEROS 8-10 SEGUNDOS A CIEGAS): Antes de usar información de frases posteriores, evalúa SOLO el bloque inicial: "
+        "detecta cualquier pronombre o referencia deíctica sin antecedente explícito en esa apertura (`unresolved_opening_references`: ej. 'esto', 'él', 'ella', 'aquello', 'ese tío', 'lo que decías').\n"
+        "PASO 2 (GUION COMPLETO): Evalúa:\n"
+        "1) Si la explicación o historia tiene sentido completo sin saltos de tema bruscos (`topic_shifts`).\n"
+        "2) Si cada [EMPALME #k] interno fluye con cohesión gramatical y sentido causal natural.\n"
+        "3) Qué operación concreta de edición (`trim_start`, `trim_end`, `extend_end_to_payoff`, `prune_digression`, "
+        "`add_context_intro_span`, `add_ai_intro_curtain`, `fix_splice`) dejaría el vídeo autónomo y redondo.\n\n"
         "TOLERANCIA A TRANSCRIPCIÓN WHISPER:\n"
         "- El texto proviene de reconocimiento automático de voz (ASR): puede carecer de puntos finales, tener comas mal puestas o erratas fonéticas menores.\n"
         "- NO penalices ausencia de signos de puntuación si la idea hablada se entiende cerrada y completa.\n"
-        "- SOLO reporta `broken_splices` si existe un marcador `[EMPALME #k]` con discontinuidad causal real o frase cortada.\n"
-        f"{missing_data_rule}{intro_rule}\n"
+        f"{missing_data_rule}{intro_rule}{focus_rule}\n"
         "Responde estrictamente en JSON válido."
     )
     usr_prompt = (
         "PRUEBA DE ESPECTADOR FRÍO (AUDITORÍA OBLIGATORIA A CIEGAS)\n"
         f"Tipo de vídeo: {cand.clip_type} | Duración estimada post-corte: {cand.estimated_post_cut_sec:.1f}s\n\n"
-        f"APERTURA (primeros segundos — el guion continúa completo abajo):\n\"{opening_preview}\"\n\n"
+        f"PRIMEROS 8-10 SEGUNDOS (EVALÚA ESTO A CIEGAS ANTES DE LEER EL RESTO):\n\"{opening_preview}\"\n\n"
         f"GUION LITERAL COMPLETO QUE SE OYE:\n{blind_script}\n\n"
         f"REGLA DE CIERRE: {closing_rule}\n\n"
         "ESCALA DE PUNTUACIÓN (1-10):\n"
-        "- 9-10: Se entiende solo de principio a fin, gancho potente, cierres limpios.\n"
-        "- 7-8: Se entiende la historia/idea, quizá le falta situar mejor los primeros 4-6s o pulir un borde.\n"
-        "- 4-6: Faltan datos clave (protagonista o remate) que deben resolverse editando tramos o añadiendo cortinilla IA.\n"
-        "- 1-3: Ininteligible, anuncio puro o corte totalmente roto.\n\n"
+        "- 9-10: Se entiende solo desde el segundo 0, único hilo temático claro, sin pronombres huérfanos y cierre limpio.\n"
+        "- 7-8: Se entiende el hilo/enfoque, quizá requiere ajustar ligeramente el inicio o pulir un borde.\n"
+        "- 4-6: Empieza difuso, faltan pasos explicativos, cambia de tema o requiere cortinilla/extensión.\n"
+        "- 1-3: Ininteligible, anuncio puro, fuera de enfoque o corte roto.\n\n"
         "Responde JSON exactamente con:\n"
         "{\n"
-        '  "who": "Protagonista, personaje, ejército, país, institución o grupo concreto del texto literal (p. ej. \'Rommel y el ejército británico\', \'los aliados\'; solo escribe DESCONOCIDO si realmente no se nombra ningún actor ni bando)",\n'
-        '  "what_and_context": "Qué ocurre, cuándo/dónde y por qué importa según el texto literal (DESCONOCIDO si falta)",\n'
+        '  "unresolved_opening_references": ["lista literal de pronombres o referencias huérfanas en los PRIMEROS 8-10s sin antecedente previo (ej. \'esto\', \'él\', \'ese caso\'), o [] si todo se entiende desde el segundo 0"],\n'
         '  "opening_4_6s_clear": true/false,\n'
-        '  "opening_issue": "Motivo concreto si los primeros 4-6s empiezan con pronombre huérfano, muletilla o sin sujeto claro",\n'
-        '  "central_question_or_conflict": "Pregunta central o conflicto que plantea el vídeo",\n'
+        '  "opening_issue": "Motivo concreto si los primeros segundos empiezan con pronombre huérfano, muletilla o sin sujeto/tema claro",\n'
+        '  "who": "Protagonista, persona, empresa, grupo o entidad concreta del texto literal (DESCONOCIDO si no se nombra)",\n'
+        '  "what_and_context": "Qué ocurre, de qué tema trata y por qué importa según el texto literal (DESCONOCIDO si falta)",\n'
+        '  "central_question_or_conflict": "Pregunta central, premisa o hilo conductor del vídeo",\n'
+        + focus_schema_lines
         + resolution_schema_line
         + spoiler_schema_line
-        + '  "answer_or_mystery_stated": "Conclusión dada o incógnita exacta en la que termina",\n'
+        + '  "answer_or_mystery_stated": "Conclusión/remate dado o incógnita exacta en la que termina",\n'
         '  "clean_start": true/false,\n'
         '  "clean_end": true/false,\n'
-        '  "splices_coherent": true/false (true si CADA [EMPALME #k] fluye con sentido lógico sin saltarse el paso causal ni cortar frase),\n'
+        '  "splices_coherent": true/false (true si CADA [EMPALME #k] fluye con sentido lógico y gramatical sin saltarse pasos causales ni cortar frases),\n'
+        '  "topic_shifts": ["lista de saltos bruscos de tema o hilos sin cerrar dentro del clip, o [] si mantiene un único hilo coherente"],\n'
         '  "broken_splices": ["descripción de empalme roto o salto incoherente si lo hay"],\n'
         '  "orphan_or_meta_refs": ["frases huérfanas sin resolver o meta-referencias al podcast como \'en esta santa casa\', \'esto es otra historia\'"],\n'
         '  "missing_context_items": ["dato concreto faltante 1"],\n'
-        '  "edit_operations": ["lista de operaciones recomendadas: trim_start | trim_end | extend_end_to_payoff | prune_digression | add_context_intro_span | reorder_cold_open_hook | add_ai_intro_curtain | fix_splice"],\n'
-        '  "director_instructions": "Instrucción concreta de montaje NLE para dejar el vídeo autónomo y perfecto (qué recortar, extender, podar o enmarcar con intro IA)",\n'
-        '  "comprehension_score": 1-10 (qué tan bien se entiende la historia central del fragmento, aunque le falte presentar contexto previo),\n'
-        '  "story_interest_score": 1-10 (atractivo narrativo, emoción, giro o valor de entretenimiento del relato en sí),\n'
+        '  "edit_operations": ["lista de operaciones recomendadas: trim_start | trim_end | extend_end_to_payoff | prune_digression | add_context_intro_span | add_ai_intro_curtain | fix_splice"],\n'
+        '  "director_instructions": "Instrucción concreta de montaje NLE para dejar el vídeo autónomo y coherente",\n'
+        '  "comprehension_score": 1-10 (qué tan bien se entiende la explicación o historia central),\n'
+        '  "explanation_completeness": 1-10 (si los argumentos, setup y conclusión quedan completos sin explicaciones a medias),\n'
+        '  "story_interest_score": 1-10 (valor de entretenimiento/interés acorde al enfoque pedido),\n'
         '  "hook_strength": 1-10,\n'
-        '  "context_clarity": 1-10 (solo de los primeros 4-6 segundos + presentación inicial),\n'
+        '  "context_clarity": 1-10 (claridad EXCLUSIVA de los primeros 8-10 segundos),\n'
         '  "clean_boundaries": 1-10,\n'
-        '  "resolution_score": 1-10 (si el tramo concluye bien su idea o deja la intriga en el punto exacto),\n'
+        '  "resolution_score": 1-10 (si concluye bien su idea/remate o deja la intriga en el punto exacto),\n'
         '  "standalone_summary": "1 frase describiendo SOLO lo que se entiende de este texto literal"\n'
         "}"
     )
@@ -1982,6 +2238,7 @@ def _run_cold_viewer_test(
     what_unknown = _is_unknown_or_vague(what_ctx)
 
     comp_sc = _normalize_score(resp.get("comprehension_score"), default=60)
+    expl_sc = _normalize_score(resp.get("explanation_completeness"), default=comp_sc)
     interest_sc = _normalize_score(resp.get("story_interest_score"), default=max(60, comp_sc))
     hook_sc = _normalize_score(resp.get("hook_strength"), default=60)
     ctx_sc = _normalize_score(resp.get("context_clarity"), default=60)
@@ -1993,8 +2250,23 @@ def _run_cold_viewer_test(
     clean_end = bool(resp.get("clean_end", True))
     splices_coherent = bool(resp.get("splices_coherent", True))
     broken_splices = [str(x).strip() for x in (resp.get("broken_splices") or []) if str(x).strip()]
+    topic_shifts = [str(x).strip() for x in (resp.get("topic_shifts") or []) if str(x).strip()]
+    unresolved_opening_refs = [
+        str(x).strip() for x in (resp.get("unresolved_opening_references") or []) if str(x).strip()
+    ]
     orphan_or_meta = [str(x).strip() for x in (resp.get("orphan_or_meta_refs") or []) if str(x).strip()]
     has_spoiler = bool(resp.get("has_spoiler", False)) if is_cliff else False
+
+    has_custom_focus = bool(editorial_brief and editorial_brief.has_custom_focus)
+    matches_user_focus = bool(resp.get("matches_user_focus", True)) if has_custom_focus else True
+    user_focus_sc = _normalize_score(resp.get("user_focus_score"), default=(85 if matches_user_focus else 40)) if has_custom_focus else 90
+    focus_mismatch = bool(
+        has_custom_focus
+        and (
+            (not matches_user_focus)
+            or (editorial_brief is not None and editorial_brief.is_strict and user_focus_sc < 65)
+        )
+    )
 
     spans_check = cand.narrative_spans or [
         NarrativeSpan(
@@ -2041,8 +2313,19 @@ def _run_cold_viewer_test(
         if sp_ei is not None:
             en_txt = sentences[sp_ei].text.strip()
             # Whisper draft transcripts frequently omit periods on complete spoken thoughts;
-            # only force bad_end when ending on a dangling function word.
-            bad_end = _norm_last_word(en_txt) in DANGLING_END_WORDS
+            # catch dangling function words and mid-sentence comma cuts across internal splices.
+            next_sp_si = (
+                id_to_idx.get(spans_check[sp_i + 1].start_sentence_id)
+                if sp_i < len(spans_check) - 1
+                else None
+            )
+            next_sp_txt = sentences[next_sp_si].text.strip() if next_sp_si is not None else ""
+            bad_end = _norm_last_word(en_txt) in DANGLING_END_WORDS or (
+                sp_i < len(spans_check) - 1
+                and en_txt.endswith((",", ";", ":"))
+                and bool(next_sp_txt)
+                and _starts_with_lowercase(next_sp_txt)
+            )
             if bad_end:
                 if sp_i == len(spans_check) - 1:
                     clean_end = False
@@ -2089,6 +2372,22 @@ def _run_cold_viewer_test(
 
     if who_unknown or what_unknown:
         ctx_sc = min(ctx_sc, 45)
+    if unresolved_opening_refs and not has_intro_curtain:
+        opening_4_6s_clear = False
+        ctx_sc = min(ctx_sc, 50)
+        for uref in unresolved_opening_refs:
+            tag_ref = f"Referencia sin antecedente en apertura: {uref}"
+            if tag_ref not in orphan_or_meta:
+                orphan_or_meta.append(tag_ref)
+    if topic_shifts:
+        splices_coherent = False
+        comp_sc = min(comp_sc, 55)
+        bnd_sc = min(bnd_sc, 55)
+        for ts in topic_shifts:
+            if ts not in broken_splices:
+                broken_splices.append(f"Salto de tema: {ts}")
+    if expl_sc < 60:
+        comp_sc = min(comp_sc, expl_sc + 10)
     if not clean_start or not clean_end:
         bnd_sc = min(bnd_sc, 55)
     if not splices_coherent or broken_splices:
@@ -2103,9 +2402,13 @@ def _run_cold_viewer_test(
 
     passed_full = bool(
         min(comp_sc, ctx_sc, bnd_sc, res_sc) >= 75
+        and expl_sc >= 70
         and hook_sc >= 70
         and not who_unknown
         and not what_unknown
+        and not unresolved_opening_refs
+        and not topic_shifts
+        and not focus_mismatch
         and clean_start
         and clean_end
         and splices_coherent
@@ -2117,8 +2420,11 @@ def _run_cold_viewer_test(
     passed_with_intro_only = bool(
         bnd_sc >= 65
         and res_sc >= 70
+        and expl_sc >= 60
         and not who_unknown
         and not what_unknown
+        and not topic_shifts
+        and not focus_mismatch
         and clean_start
         and clean_end
         and splices_coherent
@@ -2132,6 +2438,7 @@ def _run_cold_viewer_test(
         (not opening_4_6s_clear)
         or (ctx_sc < 80)
         or (hook_sc < 75)
+        or bool(unresolved_opening_refs and not has_intro_curtain)
         or (not has_intro_curtain and _opening_needs_context_bridge(opening_22, visual_bible))
     )
     missing_items = [str(x).strip() for x in (resp.get("missing_context_items") or []) if str(x).strip()]
@@ -2143,6 +2450,7 @@ def _run_cold_viewer_test(
         "what_and_context": what_ctx,
         "opening_4_6s_clear": opening_4_6s_clear,
         "opening_issue": str(resp.get("opening_issue") or "").strip(),
+        "unresolved_opening_references": unresolved_opening_refs,
         "central_question_or_conflict": str(resp.get("central_question_or_conflict") or "").strip(),
         "resolution_answered": resolution_answered,
         "has_spoiler": has_spoiler,
@@ -2151,17 +2459,22 @@ def _run_cold_viewer_test(
         "clean_end": clean_end,
         "splices_coherent": splices_coherent,
         "broken_splices": broken_splices,
+        "topic_shifts": topic_shifts,
         "orphan_or_meta_refs": orphan_or_meta,
         "missing_context_items": missing_items,
         "edit_operations": edit_ops,
         "director_instructions": str(resp.get("director_instructions") or "").strip(),
         "comprehension_score": comp_sc,
+        "explanation_completeness": expl_sc,
         "story_interest_score": interest_sc,
         "hook_strength": hook_sc,
         "context_clarity": ctx_sc,
         "clean_boundaries": bnd_sc,
         "resolution_score": res_sc,
         "raw_resolution_score": raw_res_sc,
+        "matches_user_focus": matches_user_focus,
+        "user_focus_score": user_focus_sc,
+        "focus_mismatch": focus_mismatch,
         "standalone_summary": str(resp.get("standalone_summary") or cand.summary).strip(),
         "who_unknown": who_unknown,
         "what_unknown": what_unknown,
@@ -2217,7 +2530,7 @@ def _gather_repair_context(
     map_lines: list[str] = []
     if blocks and block_map:
         non_ad = [m for m in block_map if not m.get("is_ad_or_promo")]
-        for m in non_ad[:15]:
+        for m in non_ad:
             bi = int(m.get("block_index", 0))
             if 0 <= bi < len(blocks):
                 b = blocks[bi]
@@ -2294,8 +2607,10 @@ def _request_editorial_repair(
     sentences: list[SentenceSegment],
     id_to_idx: dict[str, int],
     show_speakers: bool = False,
+    editorial_brief: Optional[EditorialBrief] = None,
+    intro_curtain_allowed: bool = True,
 ) -> dict[str, Any]:
-    """Pro NLE video editor: trims, extends, prunes digressions, moves/reorders spans, and frames standalone context."""
+    """Pro NLE video editor: applies strict repair hierarchy (extend -> trim -> intro if allowed -> reject)."""
     cur_script, _ = _format_candidate_script(cand, sentences, id_to_idx, show_speakers=show_speakers, for_blind_audit=False)
     is_cliff = cand.clip_type == "short_cliffhanger"
     is_short = cand.clip_type.startswith("short")
@@ -2311,7 +2626,10 @@ def _request_editorial_repair(
     )
 
     broken_str = ", ".join(cold_eval.get("broken_splices") or []) or "Ninguno"
-    orphan_str = ", ".join(cold_eval.get("orphan_or_meta_refs") or []) or "Ninguna"
+    orphan_str = ", ".join(
+        cold_eval.get("unresolved_opening_references") or cold_eval.get("orphan_or_meta_refs") or []
+    ) or "Ninguna"
+    topic_shifts_str = ", ".join(cold_eval.get("topic_shifts") or []) or "Ninguno"
     ops_str = ", ".join(cold_eval.get("edit_operations") or []) or "Ajustar montaje"
     dir_instr = str(cold_eval.get("director_instructions") or "").strip() or "Mejorar contexto inicial, continuidad y cierre"
     format_label = "vídeo vertical corto (9:16)" if is_short else f"vídeo {cand.clip_type} ({cand.aspect_ratio})"
@@ -2319,28 +2637,38 @@ def _request_editorial_repair(
     outline_block = (
         "\nMINI-ÍNDICE OBLIGATORIO DEL SUBTEMA DE ESTE VÍDEO:\n"
         + "\n".join(f"  {idx + 1}. {item}" for idx, item in enumerate(outline_items))
-        + "\n- Verifica que el montaje cubra todos estos puntos del subtema (poda relleno secundario con `drop_sentence_ids` si hace falta espacio, pero NO omitas el hecho/hito central).\n"
+        + "\n- Verifica que el montaje cubra todos estos puntos del subtema sin omitir la premisa o el hecho central.\n"
         if outline_items
         else ""
     )
+    brief_block = (editorial_brief.prompt_block() + "\n\n") if editorial_brief is not None else ""
+    curtain_rule = (
+        "3. CORTINILLA DE CONTEXTO (SOLO 3.ª OPCIÓN): Únicamente si el audio real del podcast NUNCA da la premisa ni extendiendo hacia atrás, "
+        "marca `needs_ai_intro_curtain: true` y redacta `suggested_intro_curtain` (12–20 palabras concretas con QUIÉN, CUÁNDO/DÓNDE y QUÉ problema, cero clickbait)."
+        if intro_curtain_allowed
+        else "3. CORTINILLA DESACTIVADA POR EL USUARIO: PROHIBIDO usar `needs_ai_intro_curtain: true`. DEBES resolver el contexto extendiendo el audio real del podcast o devolver `action: \"reject\"`."
+    )
 
     sys_prompt = (
-        "Eres un Editor de Vídeo NLE Profesional y Showrunner de documentales y reels virales (estilo Premiere/DaVinci). "
-        "Tu trabajo NO es descartar buenas historias: es MONTAR, RECORTAR, EXTENDER, PODAR y REORDENAR los tramos reales `[S####]` "
-        "para convertir este borrador en un vídeo independiente brillante, con ritmo y 100% comprensible para alguien que NO ha visto el podcast.\n"
-        "Dispones de la duración exacta `[S#### | X.Xs]` de cada frase para cuadrar el montaje sin cortar finales.\n"
+        "Eres un Editor de Vídeo NLE Profesional (Premiere/DaVinci). "
+        "Tu prioridad absoluta es la CLARIDAD NARRATIVA Y CONTINUIDAD REAL del habla, aplicando una jerarquía estricta: "
+        "1º EXTENDER hacia atrás para capturar el sujeto/premisa real; 2º RECORTAR/RE-ENCUADRAR limpio evitando collages artificiales y podas de conectores causales; "
+        "3º Cortinilla solo si está permitida y no existe contexto previo; 4º RECHAZAR si sigue difuso o fuera del enfoque pedido.\n"
         "NUNCA inventes IDs ni repitas frases. Responde estrictamente en JSON válido."
     )
     usr_prompt = (
         f"REPARACIÓN EDITORIAL NLE — {format_label.upper()}\n"
+        f"{brief_block}"
         f"Tipo de vídeo: {cand.clip_type} | Ángulo asignado: {cand.angle_theme or cand.summary[:90]}\n"
-        f"Ventana objetivo post-corte: {target_window.min_sec:.0f}s - {target_window.max_sec:.0f}s\n\n"
+        f"Ventana aproximada post-corte: {target_window.min_sec:.0f}s - {target_window.max_sec:.0f}s (no amputes la conclusión por ajustar segundos).\n\n"
         "DIAGNÓSTICO DEL JUEZ CIEGO:\n"
         f"- Protagonista detectado: {cold_eval.get('who')}\n"
         f"- Qué/Cuándo detectado: {cold_eval.get('what_and_context')}\n"
-        f"- Fallo en los primeros 4-6s: {cold_eval.get('opening_issue') or 'Falta contexto inicial claro'}\n"
+        f"- Fallo en los primeros 8-10s: {cold_eval.get('opening_issue') or 'Falta contexto inicial claro'}\n"
+        f"- Referencias huérfanas al inicio: {orphan_str}\n"
+        f"- Saltos de tema detectados: {topic_shifts_str}\n"
         f"- Empalmes rotos: {broken_str}\n"
-        f"- Pronombres huérfanos / meta-podcast: {orphan_str}\n"
+        f"- Cumple enfoque del usuario: {cold_eval.get('matches_user_focus', True)} (score={cold_eval.get('user_focus_score', 10)}/10)\n"
         f"- Datos faltantes: {', '.join(cold_eval.get('missing_context_items') or []) or 'Revisar sujeto/resolución'}\n"
         f"- Spoiler detectado (cliffhanger): {cold_eval.get('has_spoiler', False)}\n"
         f"- Operaciones sugeridas: {ops_str}\n"
@@ -2349,22 +2677,19 @@ def _request_editorial_repair(
         f"{outline_block}\n"
         f"TRAMOS ACTUALES DEL CANDIDATO:\n{cur_script}\n\n"
         f"{repair_ctx}\n\n"
-        "CAJA DE HERRAMIENTAS DE EDICIÓN PROFESIONAL (APLICA LAS QUE NECESITES):\n"
-        "1. RECORTAR (Trim): Elimina frases muletilla al inicio ('Bueno, pues...', 'A ver...') o colas flojas al final desplazando el ID de inicio/fin a la frase fuerte.\n"
-        "2. EXTENDER (Extend): Si falta el sujeto al principio o falta el remate/solución al final, amplía 1–8 frases hacia atrás o adelante usando los fragmentos cercanos.\n"
-        "3. PODAR DIGRESIONES (Prune): Si dentro de un buen bloque continuo hay 1–3 frases de relleno, bromas internas o meta-referencias al podcast ('pero esto es otra historia', 'en esta santa casa', 'si me sobra media hora'), mételas en `drop_sentence_ids` en lugar de romper la historia.\n"
-        "4. MOVER Y REORDENAR (Move & Stitch): Si ayuda al gancho, puedes poner un `cold_open_hook` de 1–2 frases impactantes delante (sin duplicarlo luego ni hacer spoiler), o traer 1–2 frases de presentación temprana como `context_intro` antes del `core` y rematar con `payoff`. Prefiere 1–2 macro-tramos fluidos antes que un picadillo de micro-cortes.\n"
-        f"5. PRESUPUESTO DE DURACIÓN: Suma los segundos `[X.Xs]` de los tramos elegidos para quedar entre {target_window.min_sec:.0f}s y {target_window.max_sec:.0f}s SIN amputar la conclusión.\n"
-        f"6. {closing_req}\n"
-        "7. CONTEXTO SEPARADO DEL PODCAST (CORTINILLA IA): Si una gran anécdota de mitad del episodio empieza con pronombres ('ella', 'esta mujer', 'esto') y forzar un empalme lejano sonaría artificial, mantén el audio del podcast natural, marca `needs_ai_intro_curtain: true` y redacta `suggested_intro_curtain` (12–22 palabras en español situando QUIÉN, CUÁNDO/DÓNDE y QUÉ problema ocurre, enlazando justo antes de la primera palabra del podcast).\n"
-        "8. POLÍTICA ANTI-DESCARTE: Tu misión es SALVAR Y EDITAR el vídeo con calidad profesional. SOLO devuelve `action: \"reject\"` si el fragmento es publicidad/promo pura o un galimatías irrecuperable.\n\n"
+        "JERARQUÍA ESTRICTA DE REPARACIÓN NLE (SIGUE ESTE ORDEN):\n"
+        "1. EXTENDER PRIMERO (`extend`): Si faltan referencias iniciales ('esto', 'él', 'ella') o falta el remate, amplía 1–10 frases hacia atrás o adelante para capturar al locutor explicando el contexto real. Prefiere 1 macro-tramo continuo.\n"
+        "2. RECORTAR Y PODAR CON CUIDADO (`trim` / `prune`): Elimina colas de temas ajenos al principio o final, o muletillas puras. PROHIBIDO borrar frases con conectores causales/explicativos ('porque', 'por eso', 'entonces', 'es decir', 'ya que') ni fabricar un collage con múltiples saltos.\n"
+        f"{curtain_rule}\n"
+        f"4. PRESUPUESTO Y CIERRE: Mantén el tramo en torno a {target_window.min_sec:.0f}s–{target_window.max_sec:.0f}s SIN amputar la explicación. {closing_req}\n"
+        "5. RECHAZO HONESTIDAD (`action: \"reject\"`): Si el clip cambia de tema de forma insalvable, no cumple el enfoque estricto pedido por el usuario o tras ampliar sigue confuso, devuelve `action: \"reject\"` en lugar de forzar un mal montaje.\n\n"
         "Devuelve JSON exacto:\n"
         "{\n"
         '  "action": "refine" | "reject",\n'
-        '  "issue": "resumen concreto de las ediciones realizadas (recorte, extensión, poda, reordenamiento o intro)",\n'
+        '  "issue": "resumen concreto de las ediciones realizadas (extend, trim, prune o reject)",\n'
         '  "drop_sentence_ids": ["S..."],\n'
         '  "needs_ai_intro_curtain": true/false,\n'
-        '  "suggested_intro_curtain": "Texto de cortinilla IA de 12-22 palabras si needs_ai_intro_curtain=true (vacío si no hace falta)",\n'
+        '  "suggested_intro_curtain": "Texto concreto de cortinilla 12-20 palabras solo si needs_ai_intro_curtain=true",\n'
         '  "refined_spans": [\n'
         f'    {{"start_sentence_id": "S...", "end_sentence_id": "S...", "role": "{span_roles_hint}"}}\n'
         "  ]\n"
@@ -2443,8 +2768,11 @@ def _audit_and_refine_candidate(
     log_cb: Optional[Callable[[str], None]] = None,
     telemetry_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     rejected_records: Optional[list[dict[str, Any]]] = None,
+    editorial_brief: Optional[EditorialBrief] = None,
+    intro_policy_override: Optional[str] = None,
+    audit_model_role: Literal["editorial", "editorial_strong", "auditor"] = "auditor",
 ) -> Optional[ClipCandidate]:
-    """Blind Director / Cold-Viewer audit prioritizing real podcast voice first, then validated AI intro if needed."""
+    """Blind Director / Cold-Viewer v2 audit with cross-model judging, modular intro policy, and user focus guard."""
     blocked = blacklisted_indices or set()
     assembled_script, _ = _format_candidate_script(cand, sentences, id_to_idx, show_speakers=show_speakers)
     if not assembled_script:
@@ -2453,6 +2781,35 @@ def _audit_and_refine_candidate(
         cand.candidate_id = f"cand_{uuid.uuid4().hex[:8]}"
     if not cand.original_title:
         cand.original_title = (cand.metadata.titles[0] if cand.metadata.titles else cand.slug) or cand.id
+
+    if intro_policy_override in ("off", "auto_if_needed", "always"):
+        intro_policy = intro_policy_override
+        intro_allowed = intro_policy in ("auto_if_needed", "always")
+    elif profile is not None:
+        intro_policy = getattr(profile.intro_curtain, "mode", None) or (
+            "auto_if_needed" if profile.intro_curtain.enabled else "off"
+        )
+        intro_allowed = intro_policy in ("auto_if_needed", "always")
+    else:
+        intro_policy = "off"
+        intro_allowed = False
+    intro_always = intro_policy == "always"
+    intro_presentation = (
+        getattr(profile.intro_curtain, "presentation_mode", "tts_curtain")
+        if profile is not None
+        else "tts_curtain"
+    )
+
+    def _is_focus_mismatch(ev_obj: dict[str, Any]) -> bool:
+        return bool(
+            editorial_brief is not None
+            and editorial_brief.has_user_focus
+            and editorial_brief.is_strict
+            and (
+                not bool(ev_obj.get("matches_user_focus", True))
+                or int(ev_obj.get("user_focus_score", 10)) < 5
+            )
+        )
 
     def _emit(msg: str) -> None:
         if log_cb is not None:
@@ -2486,6 +2843,8 @@ def _audit_and_refine_candidate(
                 "clean_boundaries": snap.get("clean_boundaries"),
                 "resolution_score": snap.get("resolution_score"),
                 "story_interest_score": snap.get("story_interest_score"),
+                "user_focus_score": snap.get("user_focus_score"),
+                "matches_user_focus": snap.get("matches_user_focus"),
                 "who": snap.get("who"),
                 "candidate": cand.model_dump(mode="json"),
             }
@@ -2504,6 +2863,7 @@ def _audit_and_refine_candidate(
             "context_clarity": ev["context_clarity"],
             "clean_boundaries": ev["clean_boundaries"],
             "resolution_score": ev["resolution_score"],
+            "explanation_completeness": ev.get("explanation_completeness", ev["resolution_score"]),
             "standalone_summary": ev["standalone_summary"],
             "audit_action": action_label,
             "audit_issue_fixed": issue_fixed,
@@ -2515,26 +2875,41 @@ def _audit_and_refine_candidate(
             "opening_issue": ev.get("opening_issue", ""),
             "splices_coherent": bool(ev.get("splices_coherent", True)),
             "broken_splices": ev.get("broken_splices", []),
+            "unresolved_opening_references": ev.get("unresolved_opening_references", []),
+            "topic_shifts": ev.get("topic_shifts", []),
             "orphan_or_meta_refs": ev.get("orphan_or_meta_refs", []),
+            "matches_user_focus": bool(ev.get("matches_user_focus", True)),
+            "user_focus_score": int(ev.get("user_focus_score", 10)),
             "has_spoiler": bool(ev.get("has_spoiler", False)),
             "model_tier_used": tier_used,
+            "audit_model_role": audit_model_role,
+            "intro_policy": intro_policy,
             "video_outline": list((cand.standalone_packaging or {}).get("video_outline") or []),
         }
 
     clip_label = cand.metadata.titles[0] if cand.metadata.titles else cand.slug
-    _emit(f"Juez Ciego evaluando '{clip_label}' ({cand.clip_type}, ~{cand.estimated_post_cut_sec:.0f}s)...")
+    _emit(f"Juez Ciego v2 ({audit_model_role}) evaluando '{clip_label}' ({cand.clip_type}, ~{cand.estimated_post_cut_sec:.0f}s)...")
 
-    # Step A: True blind cold-viewer evaluation on real podcast audio (NO episode context leaked)
+    # Step A: True blind cold-viewer v2 evaluation on real podcast audio (cross-model when available)
     eval_a = _run_cold_viewer_test(
         cand,
         sentences,
         id_to_idx,
         llm,
         show_speakers=show_speakers,
-        model_role="editorial",
+        model_role=audit_model_role,
         visual_bible=visual_bible,
+        editorial_brief=editorial_brief,
     )
-    outline_chk = _check_outline_coverage(cand, sentences, id_to_idx, llm, show_speakers=show_speakers)
+    # Run outline coverage check only for medium/long arcs or multi-span assemblies (1-span continuous Shorts have 92% false-fail rate)
+    should_check_outline = bool(
+        (cand.clip_type in ("medium", "long") or len(cand.narrative_spans or []) >= 2)
+        and ((cand.standalone_packaging or {}).get("video_outline") or [])
+    )
+    if should_check_outline:
+        outline_chk = _check_outline_coverage(cand, sentences, id_to_idx, llm, show_speakers=show_speakers)
+    else:
+        outline_chk = {"covered": True, "missing_beats": [], "repair_instruction": ""}
     missing_outline = (not outline_chk["covered"]) and bool(outline_chk["missing_beats"])
     if missing_outline:
         eval_a["missing_context_items"] = [
@@ -2546,12 +2921,19 @@ def _audit_and_refine_candidate(
             (outline_chk.get("repair_instruction") or "Incluir los puntos clave faltantes del mini-índice sin pasarse de duración.")
             + (f" | {prev_dir}" if prev_dir else "")
         )
+    focus_mismatch_a = _is_focus_mismatch(eval_a)
+    if focus_mismatch_a:
+        eval_a["missing_context_items"] = [
+            *(eval_a.get("missing_context_items") or []),
+            "El clip no responde al enfoque estricto solicitado por el usuario.",
+        ]
     _emit_tel(
         {
             "type": "judge_audit",
             "clip_title": clip_label,
             "clip_type": cand.clip_type,
             "stage": "initial",
+            "audit_model_role": audit_model_role,
             "who": eval_a.get("who", ""),
             "what_and_context": eval_a.get("what_and_context", ""),
             "comprehension_score": eval_a["comprehension_score"],
@@ -2559,6 +2941,7 @@ def _audit_and_refine_candidate(
             "context_clarity": eval_a["context_clarity"],
             "clean_boundaries": eval_a["clean_boundaries"],
             "resolution_score": eval_a["resolution_score"],
+            "explanation_completeness": eval_a.get("explanation_completeness", eval_a["resolution_score"]),
             "clean_start": eval_a["clean_start"],
             "clean_end": eval_a["clean_end"],
             "splices_coherent": eval_a.get("splices_coherent", True),
@@ -2566,15 +2949,19 @@ def _audit_and_refine_candidate(
             "has_spoiler": eval_a.get("has_spoiler", False),
             "edit_operations": eval_a.get("edit_operations", []),
             "missing_context_items": eval_a.get("missing_context_items", []),
+            "unresolved_opening_references": eval_a.get("unresolved_opening_references", []),
+            "topic_shifts": eval_a.get("topic_shifts", []),
             "orphan_or_meta_refs": eval_a.get("orphan_or_meta_refs", []),
+            "matches_user_focus": eval_a.get("matches_user_focus", True),
+            "user_focus_score": eval_a.get("user_focus_score", 10),
             "opening_issue": eval_a.get("opening_issue", ""),
             "passed_full": eval_a["passed_full"],
             "passed_with_intro_only": eval_a["passed_with_intro_only"],
             "outline_covered": outline_chk["covered"],
         }
     )
-    if (not missing_outline) and eval_a["passed_full"] and not eval_a["needs_ai_intro_curtain"]:
-        cand.standalone_packaging = _build_pkg(eval_a, "approve", "editorial", force_intro=False)
+    if (not missing_outline) and (not focus_mismatch_a) and eval_a["passed_full"] and not eval_a["needs_ai_intro_curtain"] and not intro_always:
+        cand.standalone_packaging = _build_pkg(eval_a, "approve", audit_model_role, force_intro=False)
         cand.intro_curtain_enabled = False
         cand.summary = eval_a["standalone_summary"] or cand.summary
         _emit_tel(
@@ -2596,12 +2983,12 @@ def _audit_and_refine_candidate(
 
     best_intro_cand: Optional[ClipCandidate] = None
     best_intro_score = -1
-    if (not missing_outline) and (eval_a["passed_full"] or eval_a["passed_with_intro_only"]):
-        act = "approve_needs_intro"
+    if (not missing_outline) and (not focus_mismatch_a) and (eval_a["passed_full"] or (eval_a["passed_with_intro_only"] and (intro_allowed or profile is None))):
+        act = "approve_always_intro" if (intro_always and eval_a["passed_full"]) else "approve_needs_intro"
         cand.standalone_packaging = _build_pkg(
             eval_a,
             act,
-            "editorial",
+            audit_model_role,
             issue_fixed=eval_a.get("opening_issue", ""),
             force_intro=True,
         )
@@ -2614,7 +3001,7 @@ def _audit_and_refine_candidate(
         f"bnd={eval_a['clean_boundaries']}, res={eval_a['resolution_score']}, "
         f"start_ok={eval_a['clean_start']}, end_ok={eval_a['clean_end']}, splices_ok={eval_a.get('splices_coherent', True)}, "
         f"res_ok={eval_a['resolution_answered']}, intro_ok={eval_a['passed_with_intro_only']}, "
-        f"spoiler={eval_a.get('has_spoiler', False)}). Priorizando voz real del podcast..."
+        f"focus_ok={eval_a.get('matches_user_focus', True)}, spoiler={eval_a.get('has_spoiler', False)}). Priorizando voz real del podcast..."
     )
 
     repair_ctx = _gather_repair_context(
@@ -2628,19 +3015,26 @@ def _audit_and_refine_candidate(
         show_speakers=show_speakers,
     )
 
-    is_severe = (not eval_a["passed_with_intro_only"]) and (
-        eval_a["who_unknown"]
-        or eval_a["what_unknown"]
-        or (not eval_a["resolution_answered"])
-        or (not eval_a.get("splices_coherent", True))
-        or bool(eval_a.get("has_spoiler", False))
-        or min(
-            eval_a["comprehension_score"],
-            eval_a["context_clarity"],
-            eval_a["clean_boundaries"],
-            eval_a["resolution_score"],
+    is_severe = (
+        focus_mismatch_a
+        or (
+            (not eval_a["passed_with_intro_only"])
+            and (
+                eval_a["who_unknown"]
+                or eval_a["what_unknown"]
+                or (not eval_a["resolution_answered"])
+                or (not eval_a.get("splices_coherent", True))
+                or bool(eval_a.get("topic_shifts"))
+                or bool(eval_a.get("has_spoiler", False))
+                or min(
+                    eval_a["comprehension_score"],
+                    eval_a["context_clarity"],
+                    eval_a["clean_boundaries"],
+                    eval_a["resolution_score"],
+                )
+                < 60
+            )
         )
-        < 60
     )
 
     def _run_repair_and_verify(
@@ -2656,10 +3050,12 @@ def _audit_and_refine_candidate(
             sentences=sentences,
             id_to_idx=id_to_idx,
             show_speakers=show_speakers,
+            editorial_brief=editorial_brief,
+            intro_curtain_allowed=intro_allowed,
         )
         rep_action = str(rep.get("action") or "refine").strip().lower()
         rep_issue = str(rep.get("issue") or "").strip()
-        rep_intro_hint = str(rep.get("suggested_intro_curtain") or "").strip()
+        rep_intro_hint = str(rep.get("suggested_intro_curtain") or "").strip() if intro_allowed else ""
         before_spans = [
             {"start": sp.start_sentence_id, "end": sp.end_sentence_id, "role": sp.role}
             for sp in (cand.narrative_spans or [])
@@ -2674,7 +3070,7 @@ def _audit_and_refine_candidate(
                 "before_spans": before_spans,
                 "after_spans": rep.get("refined_spans") or [],
                 "drop_sentence_ids": rep.get("drop_sentence_ids") or [],
-                "needs_ai_intro_curtain": bool(rep.get("needs_ai_intro_curtain", False)),
+                "needs_ai_intro_curtain": bool(rep.get("needs_ai_intro_curtain", False)) if intro_allowed else False,
                 "suggested_intro_curtain": rep_intro_hint,
             }
         )
@@ -2728,8 +3124,9 @@ def _audit_and_refine_candidate(
             id_to_idx,
             llm,
             show_speakers=show_speakers,
-            model_role="editorial",
+            model_role=audit_model_role,
             visual_bible=visual_bible,
+            editorial_brief=editorial_brief,
         )
         _emit_tel(
             {
@@ -2737,6 +3134,7 @@ def _audit_and_refine_candidate(
                 "clip_title": clip_label,
                 "clip_type": rebuilt.clip_type,
                 "stage": f"post_repair_{tier}",
+                "audit_model_role": audit_model_role,
                 "who": ver_eval.get("who", ""),
                 "what_and_context": ver_eval.get("what_and_context", ""),
                 "comprehension_score": ver_eval["comprehension_score"],
@@ -2744,6 +3142,7 @@ def _audit_and_refine_candidate(
                 "context_clarity": ver_eval["context_clarity"],
                 "clean_boundaries": ver_eval["clean_boundaries"],
                 "resolution_score": ver_eval["resolution_score"],
+                "explanation_completeness": ver_eval.get("explanation_completeness", ver_eval["resolution_score"]),
                 "clean_start": ver_eval["clean_start"],
                 "clean_end": ver_eval["clean_end"],
                 "splices_coherent": ver_eval.get("splices_coherent", True),
@@ -2751,7 +3150,11 @@ def _audit_and_refine_candidate(
                 "has_spoiler": ver_eval.get("has_spoiler", False),
                 "edit_operations": ver_eval.get("edit_operations", []),
                 "missing_context_items": ver_eval.get("missing_context_items", []),
+                "unresolved_opening_references": ver_eval.get("unresolved_opening_references", []),
+                "topic_shifts": ver_eval.get("topic_shifts", []),
                 "orphan_or_meta_refs": ver_eval.get("orphan_or_meta_refs", []),
+                "matches_user_focus": ver_eval.get("matches_user_focus", True),
+                "user_focus_score": ver_eval.get("user_focus_score", 10),
                 "opening_issue": ver_eval.get("opening_issue", ""),
                 "passed_full": ver_eval["passed_full"],
                 "passed_with_intro_only": ver_eval["passed_with_intro_only"],
@@ -2763,12 +3166,14 @@ def _audit_and_refine_candidate(
             f"bnd={ver_eval['clean_boundaries']}, res={ver_eval['resolution_score']}, "
             f"start_ok={ver_eval['clean_start']}, end_ok={ver_eval['clean_end']}, "
             f"splices_ok={ver_eval.get('splices_coherent', True)}, res_ok={ver_eval['resolution_answered']}, "
-            f"intro_ok={ver_eval['passed_with_intro_only']}."
+            f"focus_ok={ver_eval.get('matches_user_focus', True)}, intro_ok={ver_eval['passed_with_intro_only']}."
         )
         return rebuilt, ver_eval, rep_issue, rep_intro_hint
 
     def _is_splice_safe_for_intro(ev_cand: dict[str, Any]) -> bool:
         """True when clip body has clean structure/resolution and can be framed with an AI intro curtain."""
+        if _is_focus_mismatch(ev_cand):
+            return False
         raw_res_val = int(ev_cand.get("raw_resolution_score", ev_cand.get("resolution_score", 0)))
         res_ok = bool(ev_cand.get("resolution_answered", False)) or (
             raw_res_val >= 65 and not ev_cand.get("has_spoiler", False)
@@ -2776,13 +3181,14 @@ def _audit_and_refine_candidate(
         return bool(
             ev_cand.get("splices_coherent", True)
             and not ev_cand.get("broken_splices")
+            and not ev_cand.get("topic_shifts")
             and not ev_cand.get("has_spoiler", False)
             and ev_cand.get("clean_end", True)
             and int(ev_cand.get("comprehension_score", 0)) >= 45
             and res_ok
         )
 
-    achieved_passed_full = bool(eval_a["passed_full"])
+    achieved_passed_full = bool(eval_a["passed_full"] and not focus_mismatch_a)
     best_salvage_cand: Optional[ClipCandidate] = None
     best_salvage_score = -1
     best_repaired_cand: Optional[ClipCandidate] = None
@@ -2797,7 +3203,7 @@ def _audit_and_refine_candidate(
         hint_txt: str,
     ) -> None:
         nonlocal best_repaired_cand, best_repaired_score, best_intro_hint
-        if not ver_obj.get("has_spoiler", False) and (
+        if (not _is_focus_mismatch(ver_obj)) and (not ver_obj.get("has_spoiler", False)) and (
             best_repaired_cand is None or ver_obj["composite_score"] >= best_repaired_score
         ):
             rebuilt_obj.standalone_packaging = _build_pkg(
@@ -2809,11 +3215,11 @@ def _audit_and_refine_candidate(
             if hint_txt:
                 best_intro_hint = hint_txt
 
-    if best_intro_cand is None and _is_splice_safe_for_intro(eval_a):
+    if best_intro_cand is None and intro_allowed and (not focus_mismatch_a) and _is_splice_safe_for_intro(eval_a):
         cand.standalone_packaging = _build_pkg(
             eval_a,
             "salvage_needs_intro",
-            "editorial",
+            audit_model_role,
             issue_fixed=eval_a.get("opening_issue", ""),
             force_intro=True,
         )
@@ -2822,13 +3228,14 @@ def _audit_and_refine_candidate(
 
     # Step B1: Fast-Track keeps healthy body safe from expensive strong-tier escalation while still
     # allowing 1 cheap boundary-repair attempt for 100% real podcast voice (guarded by Do-No-Harm).
-    intro_allowed = bool(profile is not None and profile.intro_curtain.enabled)
     fast_track_healthy = bool(
         intro_allowed
         and (not missing_outline)
+        and (not focus_mismatch_a)
         and (not eval_a.get("has_spoiler", False))
         and eval_a.get("splices_coherent", True)
         and (not eval_a.get("broken_splices"))
+        and (not eval_a.get("topic_shifts"))
         and eval_a.get("clean_end", True)
         and (eval_a.get("resolution_answered", False) or int(eval_a.get("raw_resolution_score", 0)) >= 65)
         and eval_a.get("comprehension_score", 0) >= 55
@@ -2841,8 +3248,10 @@ def _audit_and_refine_candidate(
         )
 
     def _repair_preserves_or_improves(ver_obj: dict[str, Any]) -> bool:
-        """Do-No-Harm guard: reject repairs that break splice coherence or degrade the original body."""
-        if not ver_obj.get("splices_coherent", True) or ver_obj.get("broken_splices"):
+        """Do-No-Harm guard: reject repairs that break splice coherence, topic focus, or degrade the original body."""
+        if _is_focus_mismatch(ver_obj):
+            return False
+        if not ver_obj.get("splices_coherent", True) or ver_obj.get("broken_splices") or ver_obj.get("topic_shifts"):
             return False
         if ver_obj.get("has_spoiler", False):
             return False
@@ -2854,10 +3263,10 @@ def _audit_and_refine_candidate(
 
     if fast_track_healthy or (not is_severe) or (not allow_strong_escalation):
         rebuilt_ed, ver_ed, issue_ed, hint_ed = _run_repair_and_verify("editorial")
-        if rebuilt_ed is not None and ver_ed is not None:
+        if rebuilt_ed is not None and ver_ed is not None and not _is_focus_mismatch(ver_ed):
             rebuilt_ed.candidate_id = cand.candidate_id
             rebuilt_ed.original_title = cand.original_title
-            if ver_ed["passed_full"] and not ver_ed["needs_ai_intro_curtain"]:
+            if ver_ed["passed_full"] and not ver_ed["needs_ai_intro_curtain"] and not intro_always:
                 rebuilt_ed.standalone_packaging = _build_pkg(
                     ver_ed, "refine->approve", "editorial", issue_fixed=issue_ed, force_intro=False
                 )
@@ -2876,7 +3285,7 @@ def _audit_and_refine_candidate(
                 )
                 _emit(f"Juez Ciego APRUEBA '{clip_label}' tras reparación con voz del podcast: {issue_ed}")
                 return rebuilt_ed
-            if ver_ed["passed_full"]:
+            if ver_ed["passed_full"] and (intro_allowed or not ver_ed["needs_ai_intro_curtain"]):
                 achieved_passed_full = True
                 if best_intro_cand is None or ver_ed["composite_score"] >= best_intro_score:
                     rebuilt_ed.standalone_packaging = _build_pkg(
@@ -2884,14 +3293,14 @@ def _audit_and_refine_candidate(
                         "refine->approve",
                         "editorial",
                         issue_fixed=issue_ed,
-                        force_intro=bool(ver_ed["needs_ai_intro_curtain"]),
+                        force_intro=bool(ver_ed["needs_ai_intro_curtain"] or intro_always),
                     )
                     rebuilt_ed.summary = ver_ed["standalone_summary"] or rebuilt_ed.summary
                     best_intro_cand = rebuilt_ed
                     best_intro_score = ver_ed["composite_score"]
                     if hint_ed:
                         best_intro_hint = hint_ed
-            elif ver_ed["passed_with_intro_only"] and _repair_preserves_or_improves(ver_ed) and ver_ed["composite_score"] >= best_intro_score:
+            elif intro_allowed and ver_ed["passed_with_intro_only"] and _repair_preserves_or_improves(ver_ed) and ver_ed["composite_score"] >= best_intro_score:
                 rebuilt_ed.standalone_packaging = _build_pkg(
                     ver_ed, "refine->approve_needs_intro", "editorial", issue_fixed=issue_ed, force_intro=True
                 )
@@ -2900,7 +3309,7 @@ def _audit_and_refine_candidate(
                 best_intro_score = ver_ed["composite_score"]
                 if hint_ed:
                     best_intro_hint = hint_ed
-            elif _is_splice_safe_for_intro(ver_ed) and _repair_preserves_or_improves(ver_ed) and ver_ed["composite_score"] >= best_salvage_score:
+            elif intro_allowed and _is_splice_safe_for_intro(ver_ed) and _repair_preserves_or_improves(ver_ed) and ver_ed["composite_score"] >= best_salvage_score:
                 rebuilt_ed.standalone_packaging = _build_pkg(
                     ver_ed, "refine->salvage_needs_intro", "editorial", issue_fixed=issue_ed, force_intro=True
                 )
@@ -2909,7 +3318,7 @@ def _audit_and_refine_candidate(
                 best_salvage_score = ver_ed["composite_score"]
                 if hint_ed:
                     best_intro_hint = hint_ed
-            elif _repair_preserves_or_improves(ver_ed):
+            elif intro_allowed and _repair_preserves_or_improves(ver_ed):
                 _track_repaired(rebuilt_ed, ver_ed, "editorial", issue_ed, hint_ed)
 
     # Step B2: Escalate to editorial_strong ONLY when severe or cheap repair failed without a valid intro candidate
@@ -2918,10 +3327,10 @@ def _audit_and_refine_candidate(
             used_strong_ref[0] += 1
         _emit(f"Escalando reparación quirúrgica de '{clip_label}' a modelo experto...")
         rebuilt_st, ver_st, issue_st, hint_st = _run_repair_and_verify("editorial_strong")
-        if rebuilt_st is not None and ver_st is not None:
+        if rebuilt_st is not None and ver_st is not None and not _is_focus_mismatch(ver_st):
             rebuilt_st.candidate_id = cand.candidate_id
             rebuilt_st.original_title = cand.original_title
-            if ver_st["passed_full"] and not ver_st["needs_ai_intro_curtain"]:
+            if ver_st["passed_full"] and not ver_st["needs_ai_intro_curtain"] and not intro_always:
                 rebuilt_st.standalone_packaging = _build_pkg(
                     ver_st,
                     "strong_refine->approve",
@@ -2944,13 +3353,13 @@ def _audit_and_refine_candidate(
                 )
                 _emit(f"Juez Ciego APRUEBA '{clip_label}' (experto, voz real): {issue_st}")
                 return rebuilt_st
-            if ver_st["passed_full"]:
+            if ver_st["passed_full"] and (intro_allowed or not ver_st["needs_ai_intro_curtain"]):
                 rebuilt_st.standalone_packaging = _build_pkg(
                     ver_st,
                     "strong_refine->approve",
                     "editorial_strong",
                     issue_fixed=issue_st,
-                    force_intro=bool(ver_st["needs_ai_intro_curtain"]),
+                    force_intro=bool(ver_st["needs_ai_intro_curtain"] or intro_always),
                 )
                 rebuilt_st.summary = ver_st["standalone_summary"] or rebuilt_st.summary
                 best_intro_cand = rebuilt_st
@@ -2958,7 +3367,7 @@ def _audit_and_refine_candidate(
                 achieved_passed_full = True
                 if hint_st:
                     best_intro_hint = hint_st
-            elif ver_st["passed_with_intro_only"] and _repair_preserves_or_improves(ver_st) and ver_st["composite_score"] >= best_intro_score:
+            elif intro_allowed and ver_st["passed_with_intro_only"] and _repair_preserves_or_improves(ver_st) and ver_st["composite_score"] >= best_intro_score:
                 rebuilt_st.standalone_packaging = _build_pkg(
                     ver_st,
                     "strong_refine->approve_needs_intro",
@@ -2971,7 +3380,7 @@ def _audit_and_refine_candidate(
                 best_intro_score = ver_st["composite_score"]
                 if hint_st:
                     best_intro_hint = hint_st
-            elif _is_splice_safe_for_intro(ver_st) and _repair_preserves_or_improves(ver_st) and ver_st["composite_score"] >= best_salvage_score:
+            elif intro_allowed and _is_splice_safe_for_intro(ver_st) and _repair_preserves_or_improves(ver_st) and ver_st["composite_score"] >= best_salvage_score:
                 rebuilt_st.standalone_packaging = _build_pkg(
                     ver_st,
                     "strong_refine->salvage_needs_intro",
@@ -2984,25 +3393,28 @@ def _audit_and_refine_candidate(
                 best_salvage_score = ver_st["composite_score"]
                 if hint_st:
                     best_intro_hint = hint_st
-            elif _repair_preserves_or_improves(ver_st):
+            elif intro_allowed and _repair_preserves_or_improves(ver_st):
                 _track_repaired(rebuilt_st, ver_st, "editorial_strong", issue_st, hint_st)
 
-    # Step C: Package body with AI intro curtain (pre-validated by Blind Judge!) so standalone context is crystal clear
-    target_cand = best_intro_cand or ((best_salvage_cand or best_repaired_cand) if intro_allowed else None)
+    # Step C: Package body with intro context (pre-validated by Blind Judge!) only when intro_allowed is True (or profile is None best_intro_cand)
+    target_cand = best_intro_cand if (intro_allowed or profile is None) else None
+    if target_cand is None and intro_allowed:
+        target_cand = best_salvage_cand or best_repaired_cand
     if (
         target_cand is None
         and intro_allowed
         and (not missing_outline)
+        and (not focus_mismatch_a)
         and eval_a.get("splices_coherent", True)
         and (not eval_a.get("broken_splices"))
+        and (not eval_a.get("topic_shifts"))
         and (not eval_a.get("has_spoiler", False))
         and int(eval_a.get("comprehension_score", 0)) >= 45
     ):
-        # Last-resort Step C check on the unbroken original body when NLE repairs degraded coherence
         cand.standalone_packaging = _build_pkg(
             eval_a,
             "orig_needs_intro",
-            "editorial",
+            audit_model_role,
             issue_fixed=eval_a.get("opening_issue", ""),
             force_intro=True,
         )
@@ -3021,9 +3433,12 @@ def _audit_and_refine_candidate(
                 id_to_idx=id_to_idx,
                 already_used_intros=already_used_intros,
                 suggested_intro_hint=best_intro_hint,
+                editorial_brief=editorial_brief,
             )
             target_cand.intro_curtain_enabled = True
+            target_cand.intro_curtain_presentation = intro_presentation
             target_cand.intro_curtain_text = ic_script["spoken_hook"]
+            target_cand.intro_curtain_banner_text = ic_script.get("visual_context_banner") or ic_script["spoken_hook"]
             target_cand.intro_curtain_phrases = ic_script["phrases"]
             target_cand.intro_curtain_badge = ic_script["badge"]
 
@@ -3041,7 +3456,13 @@ def _audit_and_refine_candidate(
             pre_res_ok = bool(eval_a.get("resolution_answered", False)) or pre_res_score >= 70
 
             def _eval_intro_ok(ev_ic: dict[str, Any]) -> bool:
-                splices_native = bool(ev_ic.get("splices_coherent", True)) and not bool(ev_ic.get("broken_splices"))
+                if _is_focus_mismatch(ev_ic):
+                    return False
+                splices_native = (
+                    bool(ev_ic.get("splices_coherent", True))
+                    and not bool(ev_ic.get("broken_splices"))
+                    and not bool(ev_ic.get("topic_shifts"))
+                )
                 splices_pass = splices_native or pre_splices_ok
                 min_comp = 60 if splices_native else 50
                 raw_ic_res = int(ev_ic.get("raw_resolution_score", ev_ic.get("resolution_score", 0)))
@@ -3099,9 +3520,10 @@ def _audit_and_refine_candidate(
                 id_to_idx,
                 llm,
                 show_speakers=show_speakers,
-                model_role="editorial",
+                model_role=audit_model_role,
                 visual_bible=visual_bible,
                 include_intro_curtain=True,
+                editorial_brief=editorial_brief,
             )
             intro_ok = _eval_intro_ok(intro_eval)
             if not intro_ok:
@@ -3112,6 +3534,8 @@ def _audit_and_refine_candidate(
                     fail_reasons.append("NO nombró explícitamente al protagonista/sujeto real (who=DESCONOCIDO)")
                 if intro_eval["what_unknown"]:
                     fail_reasons.append("NO situó el problema, época o escenario (what=DESCONOCIDO)")
+                if intro_eval.get("unresolved_opening_references"):
+                    fail_reasons.append("Quedaron referencias sin antecedente: " + ", ".join(str(x) for x in intro_eval["unresolved_opening_references"][:3]))
                 if intro_eval.get("missing_context_items"):
                     fail_reasons.append("Faltó: " + ", ".join(str(x) for x in intro_eval["missing_context_items"][:4]))
                 if intro_eval.get("opening_issue"):
@@ -3119,7 +3543,7 @@ def _audit_and_refine_candidate(
                 retry_note = (
                     "IMPORTANTE — La cortinilla anterior NO pasó el Juez Ciego por: "
                     + ("; ".join(fail_reasons) or f"comprehension={intro_eval['comprehension_score']}, context={intro_eval['context_clarity']}")
-                    + ". Reescríbela dando el protagonista exacto, año/lugar y conflicto en 12-22 palabras"
+                    + ". Reescríbela dando el protagonista exacto, año/lugar y conflicto en 10-16 palabras"
                     + (" SIN revelar el desenlace." if target_cand.clip_type == "short_cliffhanger" else ".")
                 )
                 ic_retry = generate_intro_curtain_script(
@@ -3132,8 +3556,10 @@ def _audit_and_refine_candidate(
                     already_used_intros=already_used_intros,
                     anti_spoiler_note=retry_note,
                     suggested_intro_hint=best_intro_hint,
+                    editorial_brief=editorial_brief,
                 )
                 target_cand.intro_curtain_text = ic_retry["spoken_hook"]
+                target_cand.intro_curtain_banner_text = ic_retry.get("visual_context_banner") or ic_retry["spoken_hook"]
                 target_cand.intro_curtain_phrases = ic_retry["phrases"]
                 target_cand.intro_curtain_badge = ic_retry["badge"]
                 intro_eval = _run_cold_viewer_test(
@@ -3142,9 +3568,10 @@ def _audit_and_refine_candidate(
                     id_to_idx,
                     llm,
                     show_speakers=show_speakers,
-                    model_role="editorial",
+                    model_role=audit_model_role,
                     visual_bible=visual_bible,
                     include_intro_curtain=True,
+                    editorial_brief=editorial_brief,
                 )
                 intro_ok = _eval_intro_ok(intro_eval)
 
@@ -3207,13 +3634,15 @@ def _audit_and_refine_candidate(
                 }
             )
             _emit(
-                f"Juez Ciego APRUEBA '{clip_label}' con cortinilla IA pre-validada "
+                f"Juez Ciego APRUEBA '{clip_label}' con cortinilla [{intro_presentation}] pre-validada "
                 f"(comp={intro_eval['comprehension_score']}, ctx={intro_eval['context_clarity']}): "
                 f"\"{target_cand.intro_curtain_text}\""
             )
         return target_cand
 
-    dis_reason = eval_a.get("opening_issue") or "Sin contexto autónomo válido"
+    dis_reason = eval_a.get("opening_issue") or (
+        "No cumple enfoque estricto del usuario" if focus_mismatch_a else "Sin contexto autónomo válido"
+    )
     _emit_tel(
         {
             "type": "candidate_outcome",
@@ -3226,7 +3655,7 @@ def _audit_and_refine_candidate(
         }
     )
     _record_rejection(f"Descartado por Juez Ciego: {dis_reason}", eval_a)
-    _emit(f"Juez Ciego DESCARTA '{clip_label}': no pudo garantizar contexto autónomo válido; se buscará otro ángulo.")
+    _emit(f"Juez Ciego DESCARTA '{clip_label}': {dis_reason}.")
     return None
 
 
@@ -3241,12 +3670,13 @@ def _plan_distinct_episode_angles(
     modality_counts: Optional[dict[str, int]] = None,
     blacklisted_indices: Optional[set[int]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
+    editorial_brief: Optional[EditorialBrief] = None,
 ) -> list[dict[str, Any]]:
-    """Plan mutually exclusive thematic sub-angles/chapters before Short selection."""
+    """Plan mutually exclusive, self-contained thematic sub-angles honoring user editorial brief."""
     if total_shorts <= 0 or not sentences:
         return []
 
-    blocked = blacklisted_indices or set()
+    brief = editorial_brief or resolve_editorial_brief(profile)
     ask_angles = min(12, max(total_shorts * 3, 6))
 
     overview_lines: list[str] = []
@@ -3261,10 +3691,13 @@ def _plan_distinct_episode_angles(
                 clean_b = [s for s in b_ref["sentences"][:3]]
                 sample = " ".join(s.text for s in clean_b)[:140]
             resumen = " ".join(str(m.get("resumen_breve") or "").split())[:220]
+            focus_tag = f" enfoque_usuario={m.get('relevancia_enfoque_usuario', 5)}/10" if brief.has_user_focus else ""
+            t_changes = m.get("topic_change_sentence_ids") or []
+            tc_tag = f" cambios={','.join(str(x) for x in t_changes[:4])}" if t_changes else ""
             overview_lines.append(
                 f"- BLOQUE B{bi} ({m.get('tema', '')}) | interés={m.get('interes_general', 5)}/10 "
-                f"hook={m.get('potencial_cliffhanger', 5)}/10 concl={m.get('potencial_conclusivo', 5)}/10 "
-                f"| Resumen: {resumen} | Muestra: {sample}"
+                f"hook={m.get('potencial_cliffhanger', 5)}/10 concl={m.get('potencial_conclusivo', 5)}/10"
+                f"{focus_tag}{tc_tag} | Resumen: {resumen} | Muestra: {sample}"
             )
     else:
         for bi, b in enumerate(blocks):
@@ -3284,32 +3717,43 @@ def _plan_distinct_episode_angles(
     if modality_counts:
         mod_desc = ", ".join(f"{k}={v}" for k, v in modality_counts.items() if v > 0)
 
+    if brief.has_user_focus:
+        editorial_objective = (
+            "Tu REGLA #1 PRIORITARIA es obedecer exactamente la DIRECTRIZ EDITORIAL DEL USUARIO:\n"
+            f"-> {brief.selection_focus_hint()}\n"
+            "NO fuerces dramatismo ni clímax artificiales si el usuario pidió humor, un tema concreto o explicaciones claras. "
+            "Prioriza unidades explicativas COMPLETAS y autosuficientes que cumplan el enfoque pedido."
+        )
+    else:
+        editorial_objective = (
+            "Tu misión es detectar las historias, anécdotas o ideas MÁS MAGNÉTICAS, CLARAS Y AUTOSUFICIENTES del episodio "
+            "(priorizando unidades explicativas completas con principio, sujeto claro y remate o incógnita frente a enumeraciones planas)."
+        )
+
     sys_prompt = (
-        "Eres Showrunner Editorial y Estratega de Contenido Vertical experto en planificación temática de podcasts. "
-        "Incluso cuando un episodio trata sobre un único protagonista o gran tema, SIEMPRE contiene sub-ángulos, "
-        "capítulos, anécdotas humanas/épicas, giros de inteligencia o espionaje, dilemas y clímax COMPLETAMENTE DISTINTOS entre sí.\n"
-        "Tu misión es detectar las historias MÁS MAGNÉTICAS, DRAMÁTICAS Y MEMORABLES del episodio completo "
-        "(priorizando anécdotas de acción, giros inesperados, espionaje, errores fatales o datos sorprendentes por encima de descripciones geográficas o listas técnicas), "
-        "identificando qué bloques contienen cada historia.\n"
+        "Eres Showrunner Editorial experto en planificación temática de podcasts. "
+        f"{editorial_objective}\n"
+        "Para evitar clips sin contexto, cada ángulo debe identificar dónde empieza realmente el tema y qué frases `[S####]` presentan por primera vez al protagonista/concepto.\n"
         "Responde SOLO JSON válido con clave 'angles'."
     )
     usr_prompt = (
-        f"Podcast: {profile.podcast_name} | Nicho: {profile.niche_description}\n"
+        f"{_profile_editorial_context(profile, brief)}\n"
         f"Tema global del episodio: {vb.get('episode_topic', '')}\n"
         f"Época/Escenario: {vb.get('era_or_setting', '')}\n"
         f"Hilo narrativo: {vb.get('narrative_spine', '')}\n"
-        f"Planifica {ask_angles} sub-ángulos TOTALMENTE INDEPENDIENTES ordenados de mayor a menor gancho narrativo para cubrir cuotas ({mod_desc or f'shorts={total_shorts}'}) y tener alternativas sólidas.\n\n"
-        "REGLAS ESTRICTAS DE DIVERSIFICACIÓN Y SELECCIÓN:\n"
-        "1. PRIORIZA LAS GRANDES HISTORIAS DEL EPISODIO: Busca episodios memorables, hazañas, choques inesperados, espías/engaños o dilemas humanos a lo largo de TODO el mapa (principio, nudo y clímax), NO te quedes solo con la introducción logística.\n"
-        "2. CADA sub-ángulo debe responder a una pregunta, conflicto o anécdota DISTINTA.\n"
-        "3. PROHIBIDO proponer dos ángulos sobre el mismo evento si solo cambia el título.\n"
-        "4. Indica qué bloques `B#` contienen la historia (`target_blocks`) y qué contexto necesita un espectador nuevo que no ha visto el podcast (`cold_viewer_context`).\n\n"
+        f"Planifica {ask_angles} sub-ángulos TOTALMENTE INDEPENDIENTES ordenados de mayor a menor encaje con el objetivo editorial ({mod_desc or f'shorts={total_shorts}'}).\n\n"
+        "REGLAS ESTRICTAS DE DIVERSIFICACIÓN Y AUTOSUFICIENCIA:\n"
+        "1. UNIDADES EXPLICATIVAS COMPLETAS: No propongas solo un remate o frase suelta que dependa de 20 minutos atrás sin su premisa.\n"
+        "2. CADA sub-ángulo debe responder a un tema, chiste, argumento o anécdota DISTINTA (cero clones).\n"
+        "3. Indica `target_blocks`, `topic_boundary_note` (dónde arranca y cierra realmente ese tema), `required_context_sentence_ids` (IDs `[S####]` donde se presenta por primera vez el sujeto/concepto) y `cold_viewer_context`.\n\n"
         "MAPA DEL EPISODIO:\n"
-        + "\n".join(overview_lines[:48])
+        + "\n".join(overview_lines)
         + "\n\nDevuelve JSON exacto:\n"
         '{"angles": [{"angle_id": "A1", "angle_theme": "título concreto del sub-ángulo (3-8 palabras)", '
-        '"central_question": "pregunta específica que responde o plantea este ángulo", '
+        '"central_question": "pregunta o idea central que desarrolla este ángulo", '
         '"cold_viewer_context": "quién, cuándo y qué necesita saber un espectador nuevo en 1 frase", '
+        '"topic_boundary_note": "dónde empieza y termina realmente este tema sin invadir otros", '
+        '"required_context_sentence_ids": ["S0010"], '
         '"target_blocks": [0, 1], "recommended_modality": "short_conclusive | short_cliffhanger", '
         '"why_distinct": "en qué se diferencia del resto"}]}'
     )
@@ -3332,11 +3776,15 @@ def _plan_distinct_episode_angles(
         if aid in seen_ids:
             aid = f"A{idx}"
         seen_ids.add(aid)
+        req_sids = [str(x).strip() for x in (a.get("required_context_sentence_ids") or []) if str(x).strip()]
         out.append(
             {
                 "angle_id": aid,
                 "angle_theme": theme,
                 "central_question": str(a.get("central_question") or "").strip(),
+                "cold_viewer_context": str(a.get("cold_viewer_context") or "").strip(),
+                "topic_boundary_note": str(a.get("topic_boundary_note") or "").strip(),
+                "required_context_sentence_ids": req_sids,
                 "target_blocks": [int(x) for x in (a.get("target_blocks") or []) if isinstance(x, (int, float))],
                 "recommended_modality": str(a.get("recommended_modality") or "short_conclusive").strip(),
                 "why_distinct": str(a.get("why_distinct") or "").strip(),
@@ -3371,22 +3819,23 @@ def _select_shorts_by_modality(
     exclude_intervals: Optional[list[tuple[float, float]]] = None,
     exclude_topics: Optional[list[str]] = None,
     assigned_angles: Optional[list[dict[str, Any]]] = None,
+    editorial_brief: Optional[EditorialBrief] = None,
 ) -> list[ClipCandidate]:
     if count <= 0:
         return []
 
+    brief = editorial_brief or resolve_editorial_brief(profile)
     ask_n = max(count + 2, 4) if model_role == "editorial" else min(4, count + 2)
-    buf_min = round(max(30.0, window.min_sec * 1.05), 1)
-    buf_max = round(max(buf_min + 12.0, window.max_sec * 0.90), 1)
+    buf_min = round(max(25.0, window.min_sec * 1.0), 1)
+    buf_max = round(max(buf_min + 12.0, window.max_sec * 0.95), 1)
 
     if modality == "short_cliffhanger":
         mode_rules = (
             "MODALIDAD: SHORTS CON CLIFFHANGER (LAZO ABIERTO E INTRIGA GENUINA CON CONTEXTO 100% CLARO).\n"
             "- Presenta EXPLÍCITAMENTE quién es el protagonista, qué problema ocurre, cuándo/dónde y por qué importa.\n"
-            "- Corta en una idea/oración completa justo en el pico de intriga ANTES de revelar la solución final, dejando clarísimo qué falta por resolver.\n"
-            "- PROHIBIDO usar `role=\"payoff\"` en short_cliffhanger: NO reveles la solución ni el desenlace (ni en el texto ni en títulos).\n"
-            "- Si usas un `cold_open_hook` delante, NUNCA debe destripar la resolución ni repetirse luego.\n"
-            "- Incluye obligatoriamente 'cliffhanger_question' (pregunta magnética máx. 9 palabras)."
+            "- Corta en una idea/oración completa justo en el pico de intriga ANTES de revelar la solución final.\n"
+            "- PROHIBIDO usar `role=\"payoff\"` en short_cliffhanger: NO reveles la solución ni el desenlace.\n"
+            "- Incluye obligatoriamente 'cliffhanger_question' (pregunta abierta máx. 9 palabras)."
         )
         span_example = (
             '  "spans": [\n'
@@ -3396,27 +3845,21 @@ def _select_shorts_by_modality(
         )
     else:
         mode_rules = (
-            "MODALIDAD: SHORTS CONCLUSIVOS (VÍDEO VERTICAL AUTOCONCLUSIVO CON GANCHO, DESARROLLO Y REMATE REAL).\n"
-            "- Elige historias, descubrimientos o anécdotas COMPLETAS donde haya principio, contexto, nudo y CONCLUSIÓN/RESPUESTA REAL.\n"
-            "- EDICIÓN PROFESIONAL: Prefiere 1 macro-tramo continuo sólido o 2-3 tramos bien hilados (`cold_open_hook` opcional + `context_intro` + `core` + `payoff`), "
-            "usando `drop_sentence_ids` para podar digresiones o meta-referencias ('pero esto es otra historia', 'en esta santa casa') sin romper el relato.\n"
-            "- Arquetipos:\n"
-            "  * mini_historia (anécdota completa con principio, nudo y desenlace real)\n"
-            "  * pregunta_respuesta (pregunta o enigma + respuesta explícita del podcast)\n"
-            "  * dato_contraintuitivo (afirmación sorprendente + explicación completa)\n"
-            "  * debate_contraste (contraste de ideas con cierre)"
+            "MODALIDAD: SHORTS CONCLUSIVOS (CONTINUIDAD PRIMERO, HISTORIA O ARGUMENTO COMPLETO CON CIERRE REAL).\n"
+            "- Elige momentos que respondan fielmente al enfoque editorial pedido y tengan principio, premisa clara y CONCLUSIÓN/REMATE REAL.\n"
+            "- CONTINUIDAD OBLIGATORIA: Prioriza SIEMPRE 1 único tramo continuo (`1 span`). Solo si es indispensable, antepón como máximo 1 `context_intro` previo (máx. 2 spans).\n"
+            "- PROHIBIDO usar `cold_open_hook` salvo que sea una frase 100% comprensible sin pronombres; por defecto NO uses `cold_open_hook`.\n"
+            "- Arquetipos: mini_historia | pregunta_respuesta | dato_contraintuitivo | debate_contraste | humor_setup_remate."
         )
         span_example = (
             '  "spans": [\n'
-            '    {"start_sentence_id": "S0066", "end_sentence_id": "S0068", "role": "context_intro"},\n'
-            '    {"start_sentence_id": "S0148", "end_sentence_id": "S0175", "role": "core"},\n'
-            '    {"start_sentence_id": "S0176", "end_sentence_id": "S0180", "role": "payoff"}\n'
+            '    {"start_sentence_id": "S0148", "end_sentence_id": "S0180", "role": "core"}\n'
             "  ],\n"
             '  "drop_sentence_ids": [],\n'
         )
 
     speaker_note = (
-        "\n- Hay varios hablantes etiquetados como [SPEAKER_01], [SPEAKER_02], etc. Aprovecha intercambios Pregunta->Respuesta o debates."
+        "\n- Hay varios hablantes etiquetados como [SPEAKER_01], [SPEAKER_02], etc. Aprovecha intercambios Pregunta->Respuesta o diálogos completos."
         if show_speakers
         else ""
     )
@@ -3436,18 +3879,19 @@ def _select_shorts_by_modality(
         if non_ad:
             ep_context_lines.append(
                 "Mapa resumido del episodio: "
-                + " | ".join(f"B{m.get('block_index')}: {m.get('tema', '')}" for m in non_ad[:12])
+                + " | ".join(f"B{m.get('block_index')}: {m.get('tema', '')}" for m in non_ad)
             )
     ep_context_block = ("\n" + "\n".join(ep_context_lines) + "\n") if ep_context_lines else ""
 
     angles_block = ""
     if assigned_angles:
         lines_a = []
-        for a in assigned_angles[:8]:
+        for a in assigned_angles[:12]:
             blks = ", ".join(f"B{b}" for b in (a.get("target_blocks") or []))
             cv_ctx = f" | Contexto frío: {a['cold_viewer_context']}" if a.get("cold_viewer_context") else ""
+            bnd_note = f" | Frontera tema: {a['topic_boundary_note']}" if a.get("topic_boundary_note") else ""
             lines_a.append(
-                f"  * [{a.get('angle_id', '')}] {a.get('angle_theme', '')} (Bloques: {blks or 'cualquiera'}) -> {a.get('central_question', '')}{cv_ctx}"
+                f"  * [{a.get('angle_id', '')}] {a.get('angle_theme', '')} (Bloques: {blks or 'cualquiera'}) -> {a.get('central_question', '')}{cv_ctx}{bnd_note}"
             )
         angles_block = (
             "\nSUB-ÁNGULOS / CAPÍTULOS COMPLETAMENTE DISTINTOS PLANIFICADOS (CADA CANDIDATO DEBE TRATAR UN ÁNGULO DISTINTO):\n"
@@ -3465,46 +3909,43 @@ def _select_shorts_by_modality(
             exclude_note += f"\n- PROHIBIDO repetir ideas, preguntas o sub-temas ya cubiertos en clips previos: {excl_t}."
 
     sys_prompt = (
-        "Eres Showrunner y Editor de Vídeo Vertical Profesional (YouTube Shorts, Reels, TikTok estilo Veritasium, Diary of a CEO, documentales virales). "
-        "Editas tramos reales `[S#### | X.Xs]` del podcast como un montador experto: recortas inicios flojos, podas digresiones con `drop_sentence_ids`, "
-        "empalmas `context_intro` + `core` + `payoff` (o un `cold_open_hook` opcional sin repetición) y presupuestas la duración exacta sumando los `[X.Xs]`.\n"
-        "Cada vídeo DEBE entenderse de forma 100% independiente sin haber visto el podcast completo.\n"
-        "PROHIBIDO repetir frases, clonar sub-temas entre clips o cortar oraciones a la mitad. Responde exclusivamente en JSON con clave 'clips'."
+        "Eres Showrunner y Editor de Vídeo Vertical Profesional. Priorizas la CLARIDAD NARRATIVA, la CONTINUIDAD REAL del habla y el ENFOQUE DEL USUARIO.\n"
+        f"{brief.selection_focus_hint()}\n"
+        "CONTINUIDAD PRIMERO, CIRUGÍA MÍNIMA: Prefiere 1 único tramo continuo (`1 span`) con sujeto, contexto y remate completos frente a collages fragmentados.\n"
+        "PROHIBIDO repetir frases, clonar sub-temas o cortar oraciones/argumentos a la mitad. Responde exclusivamente en JSON con clave 'clips'."
     )
     usr_prompt = (
-        f"{_profile_editorial_context(profile)}\n"
+        f"{_profile_editorial_context(profile, brief)}\n"
         f"{ep_context_block}"
         f"{angles_block}\n"
         f"{mode_rules}\n\n"
-        "CONTRATO DE MONTAJE NLE Y VÍDEO AUTOCONCLUSIVO (OBLIGATORIO):\n"
-        "1. DIVERSIDAD TEMÁTICA ESTRICTA: Cada candidato en 'clips' DEBE tratar un capítulo/sub-tema/anécdota COMPLETAMENTE DISTINTO y no solaparse temporalmente con los demás.\n"
-        "2. MONTAJE ORGÁNICO (RECORTAR, PODAR Y UNIR): Usa preferentemente 1 tramo continuo completo o máximo 2-3 tramos bien hilados en ORDEN CRONOLÓGICO. "
-        "Poda cualquier inciso molesto con `drop_sentence_ids`. Respeta las marcas `--- [PAUSA MUSICAL / CAMBIO DE BLOQUE] ---` (no pegues dos frases desconectadas de bloques musicales distintos sin puente).\n"
-        "3. ARRANQUE FUERTE Y CONTEXTO (PRIMEROS 4-6s): El primer tramo debe empezar con fuerza (PROHIBIDO abrir con muletillas como 'Como la cosa estaba...', 'Bueno, pues...', 'A ver...' ni con verbos en infinitivo dependientes como 'revelar...'). "
-        "Si la historia viene de mitad del episodio y empieza con 'ella' o 'esta mujer', antepón `context_intro` de 1-2 frases limpias o asume que irá con cortinilla IA de contexto.\n"
-        "4. MINI-ÍNDICE DEL SUBTEMA (`video_outline`): Antes de elegir los IDs, redacta un `video_outline` de 3–4 puntos concretos PARA ESTE VÍDEO (en contexto al subtema elegido, NO temas de otras partes del podcast). Cada tramo elegido debe cubrir ese mini-índice sin saltarse el hecho/nudo/solución central del subtema (usa `drop_sentence_ids` para podar relleno si hace falta espacio).\n"
-        "5. PRESUPUESTO EXACTO DE TIEMPO: Cada línea tiene su duración `[S#### | X.Xs]`. Suma los segundos para que el total bruto quede entre "
-        f"~{buf_min:.0f}s y {buf_max:.0f}s (y post-corte en {window.min_sec:.0f}s–{window.max_sec:.0f}s) SIN quedarte corto ni pasarte y cortar el final.\n"
-        "6. CERO ANUNCIOS NI PROMOS: Nunca incluyas menciones a episodios de pago, Patreon, precios, suscripciones, capítulos anteriores ni despedidas.\n"
-        "7. CIERRE LIMPIO (HARD STOP): Termina exactamente en la oración completa que remata la idea/respuesta (en conclusivo) o fija la pregunta abierta (en cliffhanger)."
+        "CONTRATO DE MONTAJE LIMPIO Y VÍDEO AUTOCONCLUSIVO (OBLIGATORIO):\n"
+        "1. DIVERSIDAD TEMÁTICA ESTRICTA: Cada candidato en 'clips' DEBE tratar un capítulo/sub-tema/momento COMPLETAMENTE DISTINTO y no solaparse temporalmente.\n"
+        "2. CONTINUIDAD PRIMERO (1 SPAN PREFERENTE): Usa 1 único tramo continuo bien delimitado (solo añade 1 `context_intro` previo si es imprescindible). PROHIBIDO crear collages de 3+ saltos artificiales y respeta siempre `--- [PAUSA MUSICAL / CAMBIO DE BLOQUE] ---`.\n"
+        "3. BLINDAJE DE `drop_sentence_ids`: Déjalo VACÍO (`[]`) por defecto. Solo poda una muletilla o inciso ajeno largo; PROHIBIDO borrar frases con nexos causales/explicativos ('porque', 'por eso', 'entonces', 'es decir', 'ya que', 'lo que significa').\n"
+        "4. ARRANQUE SIN PRONOMBRES HUÉRFANOS (PRIMEROS 8-10s): El inicio debe nombrar claramente de quién/qué se habla; no empieces con 'esto', 'él', 'ella', 'lo de antes' sin antecedente dentro del tramo.\n"
+        "5. MINI-ÍNDICE Y DURACIÓN APROXIMADA: Redacta `video_outline` (3 puntos concretos). Elige la unidad completa dentro de una ventana orientativa "
+        f"({buf_min:.0f}s–{buf_max:.0f}s, objetivo post-corte {window.min_sec:.0f}s–{window.max_sec:.0f}s). Python calculará los segundos exactos: NO amputes el contexto ni la conclusión por hacer sumas mentales.\n"
+        "6. CERO ANUNCIOS NI PROMOS: Nunca incluyas menciones a Patreon, suscripciones ni despedidas.\n"
+        "7. CIERRE LIMPIO: Termina exactamente en la oración completa que remata la explicación/chiste o fija la incógnita."
         f"{speaker_note}{exclude_note}\n"
-        f"- Selecciona {ask_n} candidatos TEMÁTICAMENTE DISTINTOS.\n\n"
+        f"- Selecciona hasta {ask_n} candidatos TEMÁTICAMENTE DISTINTOS que cumplan fielmente el enfoque (si el episodio tiene menos momentos válidos, devuelve solo los buenos, sin inventar relleno).\n\n"
         "Formato JSON de cada objeto en 'clips':\n"
         "{\n"
         '  "angle_id": "A1",\n'
         '  "angle_theme": "sub-tema único distinto al resto de clips",\n'
-        '  "video_outline": ["1) Contexto o detonante del subtema", "2) Hecho/problema central del subtema", "3) Resolución o clímax exacto"],\n'
+        '  "video_outline": ["1) Contexto/premisa", "2) Desarrollo", "3) Remate o incógnita"],\n'
         '  "narrative_archetype": "mini_historia | pregunta_respuesta | dato_contraintuitivo | debate_contraste | cliffhanger_70_30",\n'
         '  "narrative_contract": {\n'
-        '    "who": "Protagonista/entidad nombrada literalmente en el audio o en contexto",\n'
-        '    "what_and_when": "Problema/contexto + época o lugar",\n'
-        '    "central_question": "Pregunta o tensión central del vídeo",\n'
-        '    "payoff_or_cliffhanger": "Respuesta real del podcast o incógnita abierta exacta"\n'
+        '    "who": "Protagonista/entidad nombrada literalmente en el audio",\n'
+        '    "what_and_when": "Tema/problema + contexto",\n'
+        '    "central_question": "Pregunta, chiste o idea central",\n'
+        '    "payoff_or_cliffhanger": "Cierre real o incógnita abierta"\n'
         "  },\n"
         f"{span_example}"
         '  "score": 92,\n'
-        '  "summary": "resumen fiel explicando Gancho -> Contexto -> Cierre autónomo en audio",\n'
-        '  "hook_reason": "por qué los primeros 4-6 segundos enganchan y se entienden sin contexto previo",\n'
+        '  "summary": "resumen fiel explicando Premisa -> Desarrollo -> Cierre",\n'
+        '  "hook_reason": "por qué se entiende y engancha desde los primeros segundos",\n'
         '  "hook_text": "titular corto máx 7 palabras",\n'
         '  "cliffhanger_question": "pregunta final si aplica sino vacío",\n'
         '  "titles": ["título 1", "título 2", "título 3"],\n'
@@ -3546,10 +3987,12 @@ def _select_longform_arcs(
     show_speakers: bool = False,
     blacklisted_indices: Optional[set[int]] = None,
     visual_bible: Optional[dict[str, Any]] = None,
+    editorial_brief: Optional[EditorialBrief] = None,
 ) -> list[ClipCandidate]:
     if count <= 0 or not blocks:
         return []
 
+    brief = editorial_brief or resolve_editorial_brief(profile)
     blocked = blacklisted_indices or set()
     aspect = profile.visual.medium_aspect if clip_type == "medium" else profile.visual.long_aspect
     label_dur = "5-6 minutos" if clip_type == "medium" else "10-14 minutos"
@@ -3557,22 +4000,27 @@ def _select_longform_arcs(
     buf_max = round(window.max_sec * 1.12, 1)
 
     if len(blocks) > 3 and block_map_summaries:
-        compact_lines = [
-            f"Bloque {m.get('block_index')}: tema='{m.get('tema','')}' | "
-            f"ad_promo={bool(m.get('is_ad_or_promo', False))} | "
-            f"continua={m.get('continua_tema_anterior', False)} | "
-            f"interes={m.get('interes_general', 5)}/10 | {m.get('resumen_breve','')}"
-            for m in block_map_summaries
-        ]
+        compact_lines = []
+        for m in block_map_summaries:
+            tc_list = m.get("topic_change_sentence_ids") or []
+            tc_txt = f" cambios={','.join(str(x) for x in tc_list[:4])}" if tc_list else ""
+            f_txt = f" enfoque={m.get('relevancia_enfoque_usuario', 5)}/10" if brief.has_user_focus else ""
+            compact_lines.append(
+                f"Bloque {m.get('block_index')}: tema='{m.get('tema','')}' | "
+                f"ad_promo={bool(m.get('is_ad_or_promo', False))} | "
+                f"continua={m.get('continua_tema_anterior', False)} | "
+                f"interes={m.get('interes_general', 5)}/10{f_txt}{tc_txt} | {m.get('resumen_breve','')}"
+            )
         arc_sys = (
             "Eres director editorial de YouTube. A partir del mapa de bloques del podcast, elige los mejores "
-            "arcos temáticos continuos (EXCLUYENDO cualquier bloque de anuncios o promos). Responde en JSON con clave 'arcs' (lista)."
+            "arcos temáticos continuos (EXCLUYENDO cualquier bloque de anuncios o promos) que respeten fielmente el enfoque del usuario. "
+            "Responde en JSON con clave 'arcs' (lista)."
         )
         arc_usr = (
-            f"{_profile_editorial_context(profile)}\n\n"
+            f"{_profile_editorial_context(profile, brief)}\n\n"
             f"Necesitamos {count + 1} arcos temáticos continuos y conclusivos para vídeos tipo '{clip_type}' ({label_dur}, "
-            f"objetivo bruto {buf_min:.0f}s–{buf_max:.0f}s). Prioriza bloques que formen una historia o capítulo completo (inicio -> desarrollo -> desenlace).\n"
-            "Cada objeto en 'arcs' DEBE incluir exactamente estos campos enteros: "
+            f"objetivo bruto {buf_min:.0f}s–{buf_max:.0f}s). Prioriza bloques que formen un capítulo completo sin mezclar dos temas distintos.\n"
+            "Cada objeto en 'arcs' DEBE incluir exactamente estos campos: "
             '{"start_block": 1, "end_block": 2, "theme": "Título del arco"}.\n\n'
             + "\n".join(compact_lines)
         )
@@ -3584,7 +4032,12 @@ def _select_longform_arcs(
     if not arcs or not any(isinstance(a, dict) and "start_block" in a for a in arcs):
         if block_map_summaries:
             non_ad = [m for m in block_map_summaries if not m.get("is_ad_or_promo")] or block_map_summaries
-            ranked_m = sorted(non_ad, key=lambda m: float(m.get("interes_general", 5)), reverse=True)
+            sort_key = (
+                (lambda m: (float(m.get("relevancia_enfoque_usuario", 5)), float(m.get("interes_general", 5))))
+                if brief.has_user_focus
+                else (lambda m: (float(m.get("interes_general", 5)), 0.0))
+            )
+            ranked_m = sorted(non_ad, key=sort_key, reverse=True)
             best_b = max(0, min(len(blocks) - 1, int(ranked_m[0].get("block_index", 0))))
             span = 1 if clip_type == "medium" else 2
             sb_def = max(0, best_b)
@@ -3592,6 +4045,18 @@ def _select_longform_arcs(
             arcs = [{"start_block": sb_def, "end_block": eb_def, "theme": str(ranked_m[0].get("tema", "Arco destacado"))}]
         else:
             arcs = [{"start_block": 0, "end_block": min(len(blocks) - 1, 2), "theme": "Arco principal"}]
+
+    # Map block index -> topic_change_sentence_ids for transition guidance
+    tc_notes: list[str] = []
+    for m in (block_map_summaries or []):
+        tcs = m.get("topic_change_sentence_ids") or []
+        if tcs:
+            tc_notes.append(f"B{m.get('block_index')}: {', '.join(str(x) for x in tcs)}")
+    tc_block = (
+        f"IDs EXACTOS DE TRANSICIÓN TEMÁTICA DETECTADOS (ajusta el inicio/fin a estas fronteras para no mezclar temas): {'; '.join(tc_notes)}\n"
+        if tc_notes
+        else ""
+    )
 
     candidates: list[ClipCandidate] = []
     for arc in arcs[: count + 1]:
@@ -3626,28 +4091,26 @@ def _select_longform_arcs(
             )
 
         sys_prompt = (
-            "Eres Showrunner y Montador Jefe de YouTube (documentales y vídeo-podcasts de alta retención). "
+            "Eres Showrunner y Montador Jefe de YouTube. Priorizas la CLARIDAD NARRATIVA, la COHERENCIA TEMÁTICA (cero saltos bruscos de tema) y el ENFOQUE DEL USUARIO.\n"
             "Para este arco concreto defines primero su MINI-ÍNDICE (`video_outline`) con los 3–5 hitos esenciales "
-            "de ESE subtema específico y seleccionas tramos `[S#### | X.Xs]` que los cubran TODOS sin saltarse lo más importante "
-            "(NUNCA saltes del pasado/infancia directo al epílogo olvidando el logro, conflicto o solución principal). Responde exclusivamente en JSON con clave 'clips'."
+            "de ESE subtema específico y seleccionas un tramo continuo limpio `[S#### | X.Xs]` ajustado exactamente a las fronteras reales del tema (nunca arrastres colas de otro tema ni cortes a la mitad). "
+            "Responde exclusivamente en JSON con clave 'clips'."
         )
         usr_prompt = (
-            f"{_profile_editorial_context(profile)}\n\n"
+            f"{_profile_editorial_context(profile, brief)}\n\n"
             f"{vb_context}"
+            f"{tc_block}"
             f"Tema del arco: {arc.get('theme', 'Tema completo')}\n"
-            f"Selecciona 1 pieza magistral ({label_dur}, bruto aprox. {buf_min:.0f}s–{buf_max:.0f}s, post-corte {window.min_sec:.0f}s–{window.max_sec:.0f}s).\n\n"
-            "CONTRATO DE VÍDEO AUTOCONCLUSIVO Y MONTAJE NLE:\n"
-            "1. MINI-ÍNDICE DEL VÍDEO (`video_outline`, 3–5 puntos): Define exactamente qué 3–5 hitos debe cubrir ESTE vídeo según su tema "
-            "(p. ej. si trata de un personaje/subtema, incluye origen -> hecho o conflicto central de ese subtema -> cómo lo resolvió -> desenlace/legado). "
-            "Selecciona los tramos para cumplir el 100% de ese mini-índice dentro del presupuesto de tiempo.\n"
-            "2. ESTRUCTURA CLARA DESDE EL INICIO: Usa hasta 4 tramos cronológicos (`context_intro`, `core`, `payoff`) + 1 `cold_open_hook` opcional y disjunto al principio (sin repetirlo después). "
-            "Los primeros 4-6 segundos deben situar sujeto, escenario y conflicto con oraciones completas (PROHIBIDO empezar con 'Mientras tanto...', 'Y bueno...', 'Como la cosa estaba...').\n"
-            "3. PODA INTELIGENTE CON `drop_sentence_ids`: Si incluir el hito central del mini-índice exige espacio, poda anécdotas secundarias o digresiones con `drop_sentence_ids` para que quepa todo sin cortar la parte más importante.\n"
-            "4. CIERRE CONCLUSIVO REAL DEL PODCAST: Suma las duraciones `[X.Xs]` para llegar al clímax y abarca/empalma `payoff` con el remate completo.\n"
+            f"Selecciona 1 pieza magistral ({label_dur}, orientativo {buf_min:.0f}s–{buf_max:.0f}s, post-corte {window.min_sec:.0f}s–{window.max_sec:.0f}s).\n\n"
+            "CONTRATO DE VÍDEO AUTOCONCLUSIVO Y CONTINUIDAD:\n"
+            "1. MINI-ÍNDICE DEL VÍDEO (`video_outline`, 3–5 puntos): Define los hitos esenciales de ESTE subtema (premisa/contexto -> desarrollo -> resolución/aprendizaje) y cúbrelos al 100%.\n"
+            "2. CONTINUIDAD TEMÁTICA LIMPIA: Prefiere 1 tramo continuo continuo bien ajustado a la frontera real del tema (o como máximo 1 `context_intro` previo si falta presentar al sujeto). PROHIBIDO fabricar collages o mezclar dos temas distintos.\n"
+            "3. PODA MÍNIMA EN `drop_sentence_ids`: Déjalo vacío salvo digresiones largas ajenas al tema; PROHIBIDO borrar frases con nexos causales/explicativos ('porque', 'entonces', 'por eso', 'es decir').\n"
+            "4. CIERRE REAL SIN AMPUTACIONES: No cortes la conclusión por ajustar aritmética exacta; Python verificará la duración final.\n"
             "5. Usa score entero entre 0 y 100. El hook_text debe tener máximo 7 palabras y terminar en una frase completa.\n\n"
             "Devuelve JSON {'clips': [{'narrative_archetype': 'arco_documental', "
             "'video_outline': ['1) ...', '2) ...', '3) ...', '4) ...'], 'drop_sentence_ids': [], 'spans': ["
-            "{'start_sentence_id': 'S...', 'end_sentence_id': 'S...', 'role': 'cold_open_hook|context_intro|core|payoff'}], "
+            "{'start_sentence_id': 'S...', 'end_sentence_id': 'S...', 'role': 'context_intro|core|payoff'}], "
             "score, summary, hook_reason, hook_text, titles (3), description, hashtags (5), thumbnail_text, "
             "chapters: [{title, sentence_id}]}]}.\n\n"
             f"{anchor_block}"
@@ -3708,6 +4171,10 @@ def _deduplicate_and_audit(
     telemetry_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     audited_signatures: Optional[set[str]] = None,
     rejected_records: Optional[list[dict[str, Any]]] = None,
+    llm_workers: int = 5,
+    editorial_brief: Optional[EditorialBrief] = None,
+    intro_policy_override: Optional[str] = None,
+    audit_model_role: Literal["editorial", "editorial_strong", "auditor"] = "auditor",
 ) -> list[ClipCandidate]:
     """Select Top N non-overlapping, thematically distinct clips with Blind Director audit before rendering."""
     if requested <= 0 or not sentences:
@@ -3791,8 +4258,90 @@ def _deduplicate_and_audit(
     strong_budget = max_strong_repairs if max_strong_repairs is not None else max(2, requested + 1)
     strong_used = [0]
     total_to_audit = max(1, len(to_audit))
+    audit_lock = threading.Lock()
+    parallel_batch = min(len(to_audit), max(requested + 2, 4)) if (len(to_audit) > 1 and llm_workers > 1) else 0
 
-    for idx_c, cand in enumerate(to_audit):
+    if parallel_batch > 1:
+        parallel_slice = to_audit[:parallel_batch]
+        for cand in parallel_slice:
+            seen_sigs.add(_cand_sig(cand))
+        results_by_idx: dict[int, Optional[ClipCandidate]] = {}
+        local_rejects_by_idx: dict[int, list[dict[str, Any]]] = {}
+        done_cnt = [0]
+
+        def _audit_worker(idx_c: int, cand: ClipCandidate) -> tuple[int, Optional[ClipCandidate], list[dict[str, Any]]]:
+            local_rej: list[dict[str, Any]] = []
+            with audit_lock:
+                intros_snap = list(already_used_intros or [])
+                can_strong = strong_used[0] < strong_budget
+                if can_strong:
+                    strong_used[0] += 1
+            local_strong = [0 if can_strong else 1]
+            res = _audit_and_refine_candidate(
+                cand=cand,
+                sentences=sentences,
+                id_to_idx=id_to_idx,
+                target_window=window,
+                silence_intervals=silence_intervals,
+                audio_config=profile.audio,
+                energy_blocks=energy_blocks,
+                llm=llm,
+                show_speakers=show_speakers,
+                blacklisted_indices=blocked,
+                blocks=blocks,
+                block_map=block_map,
+                visual_bible=visual_bible,
+                allow_strong_escalation=can_strong,
+                used_strong_ref=local_strong,
+                profile=profile,
+                already_used_intros=intros_snap,
+                log_cb=log_cb,
+                telemetry_cb=telemetry_cb,
+                rejected_records=local_rej,
+                editorial_brief=editorial_brief,
+                intro_policy_override=intro_policy_override,
+                audit_model_role=audit_model_role,
+            )
+            if can_strong and local_strong[0] == 0:
+                with audit_lock:
+                    strong_used[0] = max(0, strong_used[0] - 1)
+            return idx_c, res, local_rej
+
+        eff_pool = min(max(1, int(llm_workers)), 4, parallel_batch)
+        with ThreadPoolExecutor(max_workers=eff_pool) as pool:
+            futs = [pool.submit(_audit_worker, idx_c, cand) for idx_c, cand in enumerate(parallel_slice)]
+            for fut in as_completed(futs):
+                idx_c, res_cand, local_rej = fut.result()
+                results_by_idx[idx_c] = res_cand
+                local_rejects_by_idx[idx_c] = local_rej
+                with audit_lock:
+                    done_cnt[0] += 1
+                    cur_done = done_cnt[0]
+                if progress_cb is not None and progress_range is not None:
+                    p_lo, p_hi = progress_range
+                    pct = p_lo + (p_hi - p_lo) * (cur_done / total_to_audit)
+                    lbl = stage_label or f"Auditando candidato {clip_type}"
+                    progress_cb(pct, f"{lbl} ({cur_done}/{total_to_audit}, paralelo)...")
+
+        for idx_c in range(len(parallel_slice)):
+            if rejected_records is not None and local_rejects_by_idx.get(idx_c):
+                rejected_records.extend(local_rejects_by_idx[idx_c])
+            audited = results_by_idx.get(idx_c)
+            if audited is not None and len(chosen) < requested:
+                aud_ivs = _cand_intervals(audited)
+                if not conflicts(aud_ivs, audited):
+                    chosen.append(audited)
+                    chosen_intervals.extend(aud_ivs)
+                    chosen_topic_clips.append(audited)
+                    if already_used_intros is not None and (audited.intro_curtain_text or "").strip():
+                        already_used_intros.append(audited.intro_curtain_text.strip())
+
+        rem_start = parallel_batch
+    else:
+        rem_start = 0
+
+    for idx_c in range(rem_start, len(to_audit)):
+        cand = to_audit[idx_c]
         if len(chosen) >= requested:
             break
         sig = _cand_sig(cand)
@@ -3828,6 +4377,9 @@ def _deduplicate_and_audit(
             log_cb=log_cb,
             telemetry_cb=telemetry_cb,
             rejected_records=rejected_records,
+            editorial_brief=editorial_brief,
+            intro_policy_override=intro_policy_override,
+            audit_model_role=audit_model_role,
         )
         if audited is not None:
             aud_ivs = _cand_intervals(audited)
@@ -3845,11 +4397,54 @@ def _deduplicate_and_audit(
             if conflicts(cand_ivs, cand):
                 continue
             if cand.narrative_spans and cand.estimated_post_cut_sec >= window.min_sec * 0.70:
-                if (
-                    profile is not None
-                    and profile.intro_curtain.enabled
-                    and not (cand.intro_curtain_text or "").strip()
-                ):
+                # Strip edge sentences containing meta-podcast refs or promos before regenerating AI intro
+                def _is_meta_or_promo(sent_idx: int) -> bool:
+                    raw_t = sentences[sent_idx].text if 0 <= sent_idx < len(sentences) else ""
+                    norm_t = _strip_accents_lower(raw_t)
+                    return bool(_META_PODCAST_REF_RE.search(raw_t)) or any(
+                        p.search(norm_t) for p in _PROMO_AD_PATTERNS
+                    )
+
+                cleaned_spans = []
+                for sp in cand.narrative_spans:
+                    si = id_to_idx.get(sp.start_sentence_id)
+                    ei = id_to_idx.get(sp.end_sentence_id)
+                    if si is None or ei is None:
+                        cleaned_spans.append(sp)
+                        continue
+                    while si < ei and _is_meta_or_promo(si):
+                        si += 1
+                    while ei > si and _is_meta_or_promo(ei):
+                        ei -= 1
+                    if ei >= si and not _is_meta_or_promo(si):
+                        cleaned_spans.append(
+                            sp.model_copy(
+                                update={
+                                    "start_sentence_id": sentences[si].id,
+                                    "end_sentence_id": sentences[ei].id,
+                                    "orig_start": sentences[si].start,
+                                    "orig_end": sentences[ei].end,
+                                }
+                            )
+                        )
+                if cleaned_spans:
+                    cand.narrative_spans = cleaned_spans
+                    cand.start_sentence_id = cleaned_spans[0].start_sentence_id
+                    cand.end_sentence_id = cleaned_spans[-1].end_sentence_id
+                    cand.orig_start = min(sp.orig_start for sp in cleaned_spans)
+                    cand.orig_end = max(sp.orig_end for sp in cleaned_spans)
+
+                eff_intro_policy = (
+                    intro_policy_override
+                    if intro_policy_override in ("off", "auto_if_needed", "always")
+                    else (
+                        getattr(profile.intro_curtain, "mode", None)
+                        or ("auto_if_needed" if profile.intro_curtain.enabled else "off")
+                    )
+                    if profile is not None
+                    else "off"
+                )
+                if profile is not None and eff_intro_policy in ("auto_if_needed", "always"):
                     try:
                         ic_fb = generate_intro_curtain_script(
                             cand,
@@ -3859,9 +4454,12 @@ def _deduplicate_and_audit(
                             sentences=sentences,
                             id_to_idx=id_to_idx,
                             already_used_intros=already_used_intros,
+                            editorial_brief=editorial_brief,
                         )
                         cand.intro_curtain_enabled = True
+                        cand.intro_curtain_presentation = getattr(profile.intro_curtain, "presentation_mode", "tts_curtain")
                         cand.intro_curtain_text = ic_fb["spoken_hook"]
+                        cand.intro_curtain_banner_text = ic_fb.get("visual_context_banner") or ic_fb["spoken_hook"]
                         cand.intro_curtain_phrases = ic_fb["phrases"]
                         cand.intro_curtain_badge = ic_fb["badge"]
                         if already_used_intros is not None and cand.intro_curtain_text:
@@ -3874,7 +4472,7 @@ def _deduplicate_and_audit(
                     "audit_action": "best_effort_needs_intro",
                 }
                 chosen.append(cand)
-                chosen_intervals.extend(cand_ivs)
+                chosen_intervals.extend(_cand_intervals(cand))
                 chosen_topic_clips.append(cand)
 
     # Guarantee quota on clean non-blacklisted boundaries ONLY if allow_fallback is True
@@ -3957,13 +4555,17 @@ def generate_final_clip_metadata(
     glossary: dict[str, str],
     llm: OpenRouterClient,
     intro_curtain_text: str = "",
+    factual_feedback: str = "",
+    editorial_brief: Optional[EditorialBrief] = None,
 ) -> ClipMetadata:
     """Generate/re-sync titles, summary, concise hook, chapters, and description AFTER final Pass 2 + EDL cuts."""
     if not clip.mapped_words:
         return clip.metadata
 
+    brief = editorial_brief or resolve_editorial_brief(profile)
     edited_dur = clip.edl.edited_duration if clip.edl else max(1.0, clip.mapped_words[-1].end)
-    is_longform = clip.clip_type in ("medium", "long")
+    is_content_creation = getattr(profile, "project_type", "podcast_repurposing") == "content_creation" or clip.clip_type == "full_content"
+    is_longform = (clip.clip_type in ("medium", "long")) or (is_content_creation and edited_dur >= 180.0)
 
     # Build timestamped chunks from the REAL edited timeline
     lines: list[str] = []
@@ -3986,30 +4588,47 @@ def generate_final_clip_metadata(
     )
     intro_section = (
         f"CORTINILLA DE CONTEXTO AL INICIO (voz IA antes del audio):\n\"{intro_curtain_text.strip()}\"\n\n"
-        if intro_curtain_text.strip()
+        if (intro_curtain_text.strip() and not is_content_creation)
+        else ""
+    )
+    feedback_section = (
+        f"CORRECCIÓN FACTUAL OBLIGATORIA DETECTADA EN AUDITORÍA PREVIA (corrige estos desajustes):\n{factual_feedback.strip()}\n\n"
+        if factual_feedback.strip()
         else ""
     )
     spoiler_meta_rule = (
         "- REGLA ANTI-SPOILER (short_cliffhanger): Los títulos, descripción, thumbnail_text y cliffhanger_question "
         "DEBEN generar intriga SIN revelar ni destripar el desenlace/solución."
         if clip.clip_type == "short_cliffhanger"
-        else "- Refleja fielmente el clímax y la conclusión real que se oye en el recorte."
+        else "- Refleja fielmente el contenido completo, el enfoque y el cierre real de la locución."
     )
 
-    sys_prompt = (
-        "Eres Copywriter Senior de YouTube, Reels y TikTok especializado en podcasts narrativos y documentales. "
-        "Generas metadatos 100% fieles EXCLUSIVAMENTE al texto final editado que recibirás "
-        "(PROHIBIDO mencionar anécdotas, nombres o datos que quedaron fuera del recorte final). Responde en JSON estricto."
-    )
+    if is_content_creation:
+        sys_prompt = (
+            "Eres Copywriter Senior de YouTube, Reels y TikTok especializado en vídeos narrados y locuciones originales. "
+            "Generas metadatos 100% fieles EXCLUSIVAMENTE al guion final locutado que recibirás. "
+            "PROHIBIDO mencionar la palabra 'podcast', 'episodio completo', 'recorte' o 'escuchar en Spotify/iVoox'. Responde en JSON estricto."
+        )
+        source_label = "Duración final exacta del vídeo locutado"
+        cta_desc_rule = "- description: resumen atractivo listo para publicar basado solo en esta locución, invitando a comentar o suscribirse al canal."
+    else:
+        sys_prompt = (
+            "Eres Copywriter Senior de YouTube, Reels y TikTok especializado en podcasts narrativos y documentales. "
+            "Generas metadatos 100% fieles EXCLUSIVAMENTE al texto final editado que recibirás "
+            "(PROHIBIDO mencionar anécdotas, nombres o datos que quedaron fuera del recorte final). Responde en JSON estricto."
+        )
+        source_label = "Duración final exacta del audio del podcast"
+        cta_desc_rule = "- description: resumen atractivo listo para publicar basado solo en este guion, con llamada a comentar/escuchar."
+
     usr_prompt = (
-        f"{_profile_editorial_context(profile)}\n"
-        f"Tipo: {clip.clip_type} | Duración final exacta del audio del podcast: {edited_dur:.1f} segundos.\n"
+        f"{_profile_editorial_context(profile, brief)}\n"
+        f"Tipo: {clip.clip_type} | {source_label}: {edited_dur:.1f} segundos.\n"
         f"Glosario de nombres propios: {json.dumps(glossary, ensure_ascii=False)}\n\n"
         "REGLAS ESTRICTAS (PROHIBIDO INVENTAR O PROMETER ALGO QUE NO SALE EN ESTE GUION):\n"
         "- titles: 3 títulos virales con ángulos distintos (1 curiosidad/misterio, 1 dato/impacto, 1 historia humana) fieles SOLO a este guion final.\n"
-        "- summary: 1-2 frases resumiendo con precisión el principio, nudo y cierre/incógnita que SÍ aparecen en este corte.\n"
+        "- summary: 1-2 frases resumiendo con precisión el principio, nudo y cierre que SÍ aparecen en este guion.\n"
         "- hook_text: frase gancho ultracorta (MÁXIMO 7 palabras) coherente con la apertura real.\n"
-        "- description: resumen atractivo listo para publicar basado solo en este guion, con llamada a comentar/escuchar.\n"
+        f"{cta_desc_rule}\n"
         "- hashtags: 4-6 hashtags relevantes en español sin espacios.\n"
         "- thumbnail_text: 2-4 palabras con impacto visual en mayúsculas.\n"
         "- cliffhanger_question: pregunta abierta máx. 9 palabras si es short_cliffhanger, si no ''.\n"
@@ -4019,6 +4638,7 @@ def generate_final_clip_metadata(
         '{"titles": ["..."], "summary": "...", "hook_text": "...", "description": "...", '
         '"hashtags": ["#..."], "thumbnail_text": "...", "cliffhanger_question": "...", "chapters": [{"title": "...", "time_sec": 0.0}]}\n\n'
         f"{intro_section}"
+        f"{feedback_section}"
         "GUION FINAL EDITADO CON TIEMPOS REALES:\n"
         + "\n".join(lines[:220])
     )
@@ -4078,6 +4698,82 @@ def generate_final_clip_metadata(
     )
 
 
+def verify_clip_factual_alignment(
+    clip: ClipCandidate,
+    profile: PodcasterProfile,
+    visual_bible: Optional[dict[str, Any]],
+    llm: OpenRouterClient,
+) -> dict[str, Any]:
+    """Verify post-Pass-2 factual alignment between spoken audio words and intro curtain + headline/hook metadata."""
+    spoken_body = " ".join(w.word for w in (clip.mapped_words or [])).strip()
+    if not spoken_body:
+        return {
+            "aligned": True,
+            "intro_accurate": True,
+            "metadata_accurate": True,
+            "issues": [],
+            "suggested_fix_focus": "",
+        }
+
+    intro_txt = (clip.intro_curtain_text or "").strip() if clip.intro_curtain_enabled else ""
+    banner_txt = (clip.intro_curtain_banner_text or "").strip() if clip.intro_curtain_enabled else ""
+    combined_intro = intro_txt or banner_txt
+    if intro_txt and banner_txt and banner_txt != intro_txt:
+        combined_intro = f"{intro_txt} | Rótulo visual: {banner_txt}"
+    main_title = (clip.metadata.titles[0] if clip.metadata.titles else clip.slug).strip()
+    hook_txt = (clip.metadata.hook_text or "").strip()
+    cliff_q = (clip.metadata.cliffhanger_question or "").strip() if clip.clip_type == "short_cliffhanger" else ""
+
+    vb = visual_bible or {}
+    is_cc = getattr(profile, "project_type", "podcast_repurposing") == "content_creation" or clip.clip_type == "full_content"
+    sys_prompt = (
+        "Eres Verificador Factual Senior de Edición. Comparas lo que REALMENTE se escucha en el audio editado "
+        "frente al título principal y el gancho en pantalla.\n"
+        "Debes detectar CONTRADICCIONES FACTUALES reales (ej. título afirma éxito/derrota/fecha/hecho que no ocurre "
+        "o es opuesto en el audio).\n"
+        "Tolerancia: no rechaces formulaciones equivalentes o intriga válida sin mentira factual.\n"
+        "Responde exclusivamente en JSON válido."
+    )
+    usr_prompt = (
+        f"{'Canal' if is_cc else 'Podcast'}: {profile.podcast_name} | Tipo: {clip.clip_type} | Tema: {vb.get('episode_topic', '')}\n"
+        f"INTRO IA AUDITADA: {combined_intro or '(sin cortinilla IA)'}\n"
+        f"TÍTULO PRINCIPAL: {main_title}\n"
+        f"GANCHO EN PANTALLA (hook_text): {hook_txt}\n"
+        f"PREGUNTA CLIFFHANGER: {cliff_q or '(no aplica)'}\n\n"
+        f"AUDIO HABLADO REAL (verbatim):\n{spoken_body[:4500]}\n\n"
+        "Devuelve JSON exacto:\n"
+        "{\n"
+        '  "intro_accurate": true/false,\n'
+        '  "metadata_accurate": true/false,\n'
+        '  "issues": ["lista breve de contradicciones factuales concretas o vacía []"],\n'
+        '  "suggested_fix_focus": "qué debe corregir la intro y/o los metadatos para ser 100% fieles al audio real"\n'
+        "}"
+    )
+
+    try:
+        resp = llm.chat_json("fast", sys_prompt, usr_prompt, temperature=0.1, max_tokens=600, stage="factual_check")
+    except Exception:
+        return {
+            "aligned": True,
+            "intro_accurate": True,
+            "metadata_accurate": True,
+            "issues": [],
+            "suggested_fix_focus": "",
+        }
+
+    intro_ok = bool(resp.get("intro_accurate", True)) if combined_intro else True
+    meta_ok = bool(resp.get("metadata_accurate", True))
+    issues = [str(x).strip() for x in (resp.get("issues") or []) if str(x).strip()]
+    fix_focus = str(resp.get("suggested_fix_focus") or "").strip()
+    return {
+        "aligned": bool(intro_ok and meta_ok),
+        "intro_accurate": intro_ok,
+        "metadata_accurate": meta_ok,
+        "issues": issues,
+        "suggested_fix_focus": fix_focus,
+    }
+
+
 def _split_hook_into_phrases(text: str, max_phrases: int = 4) -> list[str]:
     """Split a hook sentence into 1-4 readable visual cards without orphan 1-word lines."""
     words = [w for w in str(text or "").split() if w]
@@ -4118,9 +4814,11 @@ def generate_intro_curtain_script(
     already_used_intros: Optional[list[str]] = None,
     anti_spoiler_note: str = "",
     suggested_intro_hint: str = "",
+    editorial_brief: Optional[EditorialBrief] = None,
 ) -> dict[str, Any]:
-    """Generate contextual AI-voiced opening curtain script naming WHO, WHEN/WHERE, and WHAT before podcast audio."""
+    """Generate Option A journalistic opening curtain (editorial tier, zero clickbait) + concise visual banner."""
     ic = profile.intro_curtain
+    brief = editorial_brief or resolve_editorial_brief(profile)
     if clip.mapped_words:
         body_words = [w.word for w in clip.mapped_words if not w.censored]
         opening_quote = " ".join(body_words[:28]).strip()
@@ -4147,6 +4845,13 @@ def generate_intro_curtain_script(
     opening_issue = str(pkg.get("opening_issue") or "").strip()
     clip_angle = str(clip.angle_theme or clip.summary or "").strip()
 
+    def _to_banner(text: str) -> str:
+        clean = re.sub(r"\s+", " ", str(text or "").strip())
+        words = clean.split()
+        if len(words) <= 11:
+            return clean.rstrip(".")
+        return _trim_intro_cleanly(" ".join(words[:10]), max_words=11).rstrip(".")
+
     def _fallback_script() -> dict[str, Any]:
         ctx_core = str(
             suggested_intro_hint
@@ -4159,11 +4864,12 @@ def generate_intro_curtain_script(
         if era and _strip_accents_lower(era) not in _strip_accents_lower(ctx_core):
             spoken = f"{era}: {ctx_core[0].lower() + ctx_core[1:] if len(ctx_core) > 1 else ctx_core}."
         else:
-            spoken = f"{ctx_core}." if ctx_core else "Esta historia oculta cambió el rumbo del episodio."
-        spoken = _trim_intro_cleanly(spoken, max_words=22)
+            spoken = f"{ctx_core}." if ctx_core else "Contexto clave del fragmento del episodio."
+        spoken = _trim_intro_cleanly(spoken, max_words=18)
         badge = (ic.badge_text or "").strip() or ("CONTEXTO CLAVE" if clip.clip_type.startswith("short") else "CLAVE DEL RELATO")
         return {
             "spoken_hook": spoken,
+            "visual_context_banner": _to_banner(spoken),
             "phrases": _split_hook_into_phrases(spoken, max_phrases=4),
             "badge": " ".join(badge.split()[:3]).upper(),
         }
@@ -4183,35 +4889,49 @@ def generate_intro_curtain_script(
         else ""
     )
     cliff_rule = (
-        "\n6. ANTI-SPOILER CLIFFHANGER: Como es un 'short_cliffhanger', presenta al protagonista, época y problema con gancho máximo, pero NUNCA reveles la solución o desenlace.\n"
+        "\n7. ANTI-SPOILER CLIFFHANGER: Como es un 'short_cliffhanger', presenta al protagonista, época y problema con rigor periodístico, pero NUNCA reveles la solución o desenlace.\n"
         if clip.clip_type == "short_cliffhanger"
         else ""
     )
+    if brief.preset == "humor_jokes":
+        tone_formula = (
+            "FÓRMULA DE HUMOR/ANÉCDOTA: micro-situación neutra y concreta (6–12 palabras) que sitúa el contexto SIN arruinar ni hacer spoiler del remate o punchline."
+        )
+    elif brief.preset == "autobiography_stories":
+        tone_formula = (
+            "FÓRMULA AUTOBIOGRÁFICA: [Quién habla] + [etapa vital o lugar concreto] + [situación que está a punto de contar]."
+        )
+    else:
+        tone_formula = (
+            "FÓRMULA PERIODÍSTICA OPCIÓN A: [Quién / Qué exacto] + [Situación o dato concreto real] + [Pregunta o conflicto que aborda el clip]."
+        )
 
     system = (
-        "Eres Guionista Experto en Retención Viral para YouTube Shorts, Reels y Podcasts.\n"
-        "Debes escribir la CORTINILLA DE APERTURA (locución IA breve previa al audio del podcast) para que cualquier espectador que NO ha visto el podcast entienda el vídeo al 100% desde el segundo 0.\n"
-        "Tu objetivo es situar en una sola frase directa QUIÉN es el protagonista/sujeto exacto, CUÁNDO/DÓNDE ocurre y CUÁL es el problema o enigma de ESTE fragmento.\n"
+        "Eres Guionista Periodístico y Editor de Contexto para Podcasts en vídeo.\n"
+        "Debes escribir la CORTINILLA DE APERTURA (y su variante visual sin voz) para situar al espectador nuevo desde el segundo 0:\n"
+        "  A) `spoken_hook` (10 a 16 palabras en español fluido, 1 sola frase concreta y sin abreviaturas).\n"
+        "  B) `visual_context_banner` (6 a 11 palabras ultraclaras para mostrar como rótulo superior sin voz IA).\n"
+        f"{tone_formula}\n"
         "REGLAS ESTRICTAS:\n"
-        "1. LONGITUD Y LOCUCIÓN NATURAL: 1 sola frase incisiva de 10 a 15 palabras (~3.5s a 5.2s), en español fluido para voz en off (NUNCA más de 16 palabras ni paréntesis ni abreviaturas).\n"
-        "2. FIDELIDAD ABSOLUTA AL TRAMO REAL: Describe SOLO hechos que realmente ocurran o se escuchen en la TRANSCRIPCIÓN DEL TRAMO de abajo. PROHIBIDO inventar conclusiones o dramas que no pasan en el audio.\n"
-        "3. ANTI-REDUNDANCIA: PROHIBIDO usar fórmulas vacías ('¿Sabías este dato sobre...?') y PROHIBIDO repetir o parafrasear la primera frase literal del podcast.\n"
-        "4. PROHIBIDO dejar pronombres sueltos ('ella', 'esta mujer', 'esto') sin nombrar antes al sujeto real y su contexto.\n"
-        "5. PUENTE NATURAL: La última palabra de la cortinilla debe dar paso fluido a la primera frase del podcast.\n"
-        "6. `phrases`: divide EXACTAMENTE todas las palabras de `spoken_hook` (sin omitir ni resumir ninguna palabra) en 2 a 4 pantallas cortas de 3–5 palabras."
+        "1. CERO CLICKBAIT VACÍO: PROHIBIDO usar clichés huecos como 'No vas a creer lo que pasó', 'Escucha esta increíble historia', '¿Sabías esto?', 'Lo que ocurrió te sorprenderá' o 'Esta historia oculta'. Da hechos, nombres, fechas o el tema real.\n"
+        "2. FIDELIDAD ABSOLUTA AL TRAMO REAL: Describe SOLO hechos que realmente ocurran en la TRANSCRIPCIÓN DEL TRAMO.\n"
+        "3. ANTI-REDUNDANCIA: PROHIBIDO repetir o parafrasear la primera frase literal del podcast.\n"
+        "4. PROHIBIDO pronombres sueltos sin sujeto explícito.\n"
+        "5. PUENTE NATURAL: La última palabra de `spoken_hook` debe enlazar fluido con la primera palabra del podcast.\n"
+        "6. `phrases`: divide EXACTAMENTE todas las palabras de `spoken_hook` en 2 a 4 pantallas cortas de 3–5 palabras."
         f"{cliff_rule}\n"
-        'Responde SOLO JSON válido: {"spoken_hook": "...", "phrases": ["...", "..."], "badge": "ETIQUETA 1-3 PALABRAS"}'
+        'Responde SOLO JSON válido: {"spoken_hook": "...", "visual_context_banner": "...", "phrases": ["...", "..."], "badge": "ETIQUETA 1-3 PALABRAS"}'
     )
 
     user = (
-        f"Podcast: {profile.podcast_name} | Nicho: {profile.niche_description}\n"
+        f"{_profile_editorial_context(profile, brief)}\n"
         f"Tema global del episodio: {topic}\n"
         f"Hilo narrativo del episodio: {narrative_spine or 'No especificado'}\n"
         f"SUB-ÁNGULO ESPECÍFICO DE ESTE CLIP: {clip_angle}\n"
         f"Época/Escenario: {era or 'No especificada'}\n"
         f"Entidades/Nombres propios reales: {entities}\n"
         f"Tipo de clip: {clip.clip_type} ({clip.aspect_ratio})\n"
-        f"Diagnóstico de contexto faltante: {missing_items or opening_issue or 'Situar protagonista, época y problema en los primeros segundos'}\n"
+        f"Diagnóstico de contexto faltante: {missing_items or opening_issue or 'Situar protagonista, contexto y tema en los primeros segundos'}\n"
         f"Resumen del tramo: {clip.summary}\n"
         f"Plantilla de gancho pedida: {template}\n"
         f"Instrucción extra del usuario: {custom_note or 'Ninguna'}\n"
@@ -4232,21 +4952,28 @@ def generate_intro_curtain_script(
         return len(a_toks & b_toks) / max(1, min(len(a_toks), len(b_toks)))
 
     resp: Any = None
-    for role_tier in ("fast", "editorial"):
+    _clickbait_banned = (
+        "sabías este dato sobre",
+        "no vas a creer",
+        "no te imaginas lo que pasó",
+        "escucha esta increíble historia",
+        "te sorprenderá",
+    )
+    for role_tier in ("editorial", "editorial_strong"):
         try:
-            cand_resp = llm.chat_json(role_tier, system, user, temperature=0.35, max_tokens=800, stage="intro_curtain")
+            cand_resp = llm.chat_json(role_tier, system, user, temperature=0.25, max_tokens=800, stage="intro_curtain")
             if isinstance(cand_resp, dict):
                 cand_spoken = re.sub(r"\s+", " ", str(cand_resp.get("spoken_hook") or "").strip())
-                if len(cand_spoken.split()) >= 6 and "sabías este dato sobre" not in cand_spoken.lower():
+                low_s = cand_spoken.lower()
+                if len(cand_spoken.split()) >= 6 and not any(b in low_s for b in _clickbait_banned):
                     if _opening_overlap_ratio(cand_spoken) >= 0.55 and not anti_spoiler_note:
-                        # Retry once asking explicitly not to paraphrase the opening sentence
                         retry_usr = (
                             user
                             + "\n\nATENCIÓN: Tu borrador anterior repetía casi las mismas palabras que el inicio del podcast. "
-                            "Aporta SOLO el contexto previo (año, escenario, quién es el protagonista y qué estaba en juego) SIN parafrasear la apertura."
+                            "Aporta SOLO el contexto previo concreto (año, escenario, quién es el protagonista y qué ocurre) SIN parafrasear la apertura."
                         )
                         try:
-                            cand_retry = llm.chat_json(role_tier, system, retry_usr, temperature=0.35, max_tokens=800, stage="intro_curtain_dedup")
+                            cand_retry = llm.chat_json(role_tier, system, retry_usr, temperature=0.25, max_tokens=800, stage="intro_curtain_dedup")
                             if isinstance(cand_retry, dict) and len(str(cand_retry.get("spoken_hook") or "").split()) >= 6:
                                 cand_resp = cand_retry
                         except Exception:
@@ -4264,6 +4991,9 @@ def generate_intro_curtain_script(
         return _fallback_script()
     spoken = _trim_intro_cleanly(spoken, max_words=17)
 
+    raw_banner = re.sub(r"\s+", " ", str(resp.get("visual_context_banner") or "").strip())
+    banner = _to_banner(raw_banner) if len(raw_banner.split()) >= 4 else _to_banner(spoken)
+
     raw_phrases = [str(p).strip() for p in (resp.get("phrases") or []) if str(p).strip()]
     spoken_norm_toks = _normalize_glossary_token(spoken).split()
     phrases_norm_toks = _normalize_glossary_token(" ".join(raw_phrases)).split()
@@ -4280,6 +5010,7 @@ def generate_intro_curtain_script(
 
     return {
         "spoken_hook": spoken,
+        "visual_context_banner": banner,
         "phrases": raw_phrases,
         "badge": badge,
     }
@@ -4301,10 +5032,15 @@ def run_editorial_selection(
     log_cb: Optional[Callable[[str], None]] = None,
     telemetry_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     catalog_out: Optional[dict[str, Any]] = None,
+    llm_workers: int = 5,
+    editorial_brief: Optional[EditorialBrief] = None,
+    intro_curtain_mode_override: Optional[str] = None,
 ) -> tuple[list[ClipCandidate], list[str], list[dict[str, Any]], dict[str, str], dict[str, Any]]:
-    """Run full adaptive editorial v2: block map, glossary/Visual Bible, distinct sub-angle planning & Blind Director audit."""
+    """Run full adaptive editorial v2: EditorialBrief, block map + topic shifts, glossary/Visual Bible, sub-angles & Blind Judge v2."""
     if not sentences:
         raise ValueError("La transcripción borrador no contiene frases.")
+
+    brief = editorial_brief or resolve_editorial_brief(profile)
 
     def _emit(msg: str) -> None:
         if log_cb is not None:
@@ -4312,6 +5048,12 @@ def run_editorial_selection(
                 log_cb(msg)
             except Exception:
                 pass
+
+    if brief.has_user_focus:
+        _emit(
+            f"EditorialBrief activo: preset={brief.preset}, strictness={brief.strictness} | "
+            f"directriz='{brief.focus_prompt[:120]}'"
+        )
 
     total_duration = sentences[-1].end
     id_to_idx = {s.id: i for i, s in enumerate(sentences)}
@@ -4325,7 +5067,7 @@ def run_editorial_selection(
         req_long,
     )
 
-    block_sec = 120.0 if total_duration < 1500.0 else 300.0
+    block_sec = compute_adaptive_block_sec(total_duration)
     blocks = build_time_blocks(sentences, energy_blocks, block_sec=block_sec)
     block_map: list[dict[str, Any]] = []
 
@@ -4336,8 +5078,9 @@ def run_editorial_selection(
         batches = [blocks[i : i + 5] for i in range(0, len(blocks), 5)]
         total_batches = max(1, len(batches))
         done_batches = 0
-        with ThreadPoolExecutor(max_workers=min(4, total_batches)) as pool:
-            futs = [pool.submit(_map_single_block_batch, llm, profile, batch, show_speakers) for batch in batches]
+        map_workers = min(max(1, int(llm_workers)), total_batches)
+        with ThreadPoolExecutor(max_workers=map_workers) as pool:
+            futs = [pool.submit(_map_single_block_batch, llm, profile, batch, show_speakers, brief) for batch in batches]
             for fut in as_completed(futs):
                 block_map.extend(fut.result())
                 done_batches += 1
@@ -4361,6 +5104,7 @@ def run_editorial_selection(
         profile,
         llm,
         blacklisted_indices=blacklisted_indices,
+        editorial_brief=brief,
     )
     if glossary:
         sentences[:] = apply_glossary_to_sentences(sentences, glossary)
@@ -4392,6 +5136,7 @@ def run_editorial_selection(
             modality_counts={"short_cliffhanger": req_cliffhanger, "short_conclusive": req_conclusive},
             blacklisted_indices=blacklisted_indices,
             log_cb=log_cb,
+            editorial_brief=brief,
         )
     if telemetry_cb is not None:
         try:
@@ -4411,38 +5156,81 @@ def run_editorial_selection(
     if progress_cb and (eff_med > 0 or eff_long > 0):
         progress_cb(42.0, "Nivel 2A: Seleccionando y auditando arcos medios y largos...")
 
-    med_cands = _select_longform_arcs(
-        llm,
-        profile,
-        sentences,
-        id_to_idx,
-        blocks,
-        block_map,
-        "medium",
-        eff_med,
-        med_win,
-        eff_cut_intervals,
-        energy_blocks,
-        show_speakers,
-        blacklisted_indices=blacklisted_indices,
-        visual_bible=visual_bible,
-    )
-    long_cands = _select_longform_arcs(
-        llm,
-        profile,
-        sentences,
-        id_to_idx,
-        blocks,
-        block_map,
-        "long",
-        eff_long,
-        long_win,
-        eff_cut_intervals,
-        energy_blocks,
-        show_speakers,
-        blacklisted_indices=blacklisted_indices,
-        visual_bible=visual_bible,
-    )
+    if eff_med > 0 and eff_long > 0 and llm_workers > 1:
+        with ThreadPoolExecutor(max_workers=2) as pool_lf:
+            fut_med = pool_lf.submit(
+                _select_longform_arcs,
+                llm,
+                profile,
+                sentences,
+                id_to_idx,
+                blocks,
+                block_map,
+                "medium",
+                eff_med,
+                med_win,
+                eff_cut_intervals,
+                energy_blocks,
+                show_speakers,
+                blacklisted_indices=blacklisted_indices,
+                visual_bible=visual_bible,
+                editorial_brief=brief,
+            )
+            fut_long = pool_lf.submit(
+                _select_longform_arcs,
+                llm,
+                profile,
+                sentences,
+                id_to_idx,
+                blocks,
+                block_map,
+                "long",
+                eff_long,
+                long_win,
+                eff_cut_intervals,
+                energy_blocks,
+                show_speakers,
+                blacklisted_indices=blacklisted_indices,
+                visual_bible=visual_bible,
+                editorial_brief=brief,
+            )
+            med_cands = fut_med.result()
+            long_cands = fut_long.result()
+    else:
+        med_cands = _select_longform_arcs(
+            llm,
+            profile,
+            sentences,
+            id_to_idx,
+            blocks,
+            block_map,
+            "medium",
+            eff_med,
+            med_win,
+            eff_cut_intervals,
+            energy_blocks,
+            show_speakers,
+            blacklisted_indices=blacklisted_indices,
+            visual_bible=visual_bible,
+            editorial_brief=brief,
+        )
+        long_cands = _select_longform_arcs(
+            llm,
+            profile,
+            sentences,
+            id_to_idx,
+            blocks,
+            block_map,
+            "long",
+            eff_long,
+            long_win,
+            eff_cut_intervals,
+            energy_blocks,
+            show_speakers,
+            blacklisted_indices=blacklisted_indices,
+            visual_bible=visual_bible,
+            editorial_brief=brief,
+        )
 
     chosen_long = _deduplicate_and_audit(
         long_cands,
@@ -4463,7 +5251,7 @@ def run_editorial_selection(
         blocks=blocks,
         block_map=block_map,
         visual_bible=visual_bible,
-        allow_fallback=True,
+        allow_fallback=(not brief.is_strict),
         progress_cb=progress_cb,
         progress_range=(44.0, 53.0),
         stage_label="Auditando vídeo largo",
@@ -4473,6 +5261,9 @@ def run_editorial_selection(
         telemetry_cb=telemetry_cb,
         audited_signatures=audited_signatures,
         rejected_records=rejected_records,
+        llm_workers=llm_workers,
+        editorial_brief=brief,
+        intro_policy_override=intro_curtain_mode_override,
     )
     long_span_ivs = [(sp.orig_start, sp.orig_end) for c in chosen_long for sp in (c.narrative_spans or [])] or [
         (c.orig_start, c.orig_end) for c in chosen_long
@@ -4496,7 +5287,7 @@ def run_editorial_selection(
         blocks=blocks,
         block_map=block_map,
         visual_bible=visual_bible,
-        allow_fallback=True,
+        allow_fallback=(not brief.is_strict),
         progress_cb=progress_cb,
         progress_range=(53.0, 62.0),
         stage_label="Auditando vídeo medio",
@@ -4506,6 +5297,9 @@ def run_editorial_selection(
         telemetry_cb=telemetry_cb,
         audited_signatures=audited_signatures,
         rejected_records=rejected_records,
+        llm_workers=llm_workers,
+        editorial_brief=brief,
+        intro_policy_override=intro_curtain_mode_override,
     )
     longform_spans = [
         (sp.orig_start, sp.orig_end)
@@ -4515,6 +5309,13 @@ def run_editorial_selection(
 
     if progress_cb:
         progress_cb(65.0, "Nivel 2B: Selección narrativa y auditoría de Shorts Cliffhanger vs. Conclusivos...")
+
+    def _evenly_sample_sentences(src_list: list[SentenceSegment], max_n: int = 420) -> list[SentenceSegment]:
+        if len(src_list) <= max_n:
+            return src_list
+        step = (len(src_list) - 1) / float(max(1, max_n - 1))
+        idxs = sorted({min(len(src_list) - 1, int(round(k * step))) for k in range(max_n)})
+        return [src_list[i] for i in idxs]
 
     def build_excerpt_for_modality(key: str) -> str:
         clean_all = [s for i, s in enumerate(sentences) if i not in blacklisted_indices]
@@ -4527,7 +5328,7 @@ def run_editorial_selection(
             )
         if not block_map:
             return _format_sentences_block(
-                (clean_all or sentences)[:420],
+                _evenly_sample_sentences(clean_all or sentences, 420),
                 show_speakers=show_speakers,
                 music_breaks=music_breaks,
                 include_durations=True,
@@ -4536,7 +5337,11 @@ def run_editorial_selection(
         non_ad_blocks = [m for m in block_map if not m.get("is_ad_or_promo")] or block_map
         ranked = sorted(
             non_ad_blocks,
-            key=lambda m: float(m.get(key, 5))
+            key=lambda m: (
+                float(m.get("relevancia_enfoque_usuario", 5)) * 2.0 + float(m.get(key, 5))
+                if brief.has_user_focus
+                else float(m.get(key, 5))
+            )
             + (1.2 if blocks[min(len(blocks) - 1, int(m.get("block_index", 0)))]["energy"] == "alta" else 0.0),
             reverse=True,
         )
@@ -4554,7 +5359,7 @@ def run_editorial_selection(
             bi = min(len(blocks) - 1, int(m.get("block_index", 0)))
             if bi not in picked_bis:
                 picked_bis.append(bi)
-            if len(picked_bis) >= min(9, len(sorted_non_ad_bis)):
+            if len(picked_bis) >= min(14, len(sorted_non_ad_bis)):
                 break
         top_indices = sorted(set(picked_bis))
         parts = []
@@ -4576,7 +5381,7 @@ def run_editorial_selection(
             "\n\n".join(parts)
             if parts
             else _format_sentences_block(
-                (clean_all or sentences)[:420],
+                _evenly_sample_sentences(clean_all or sentences, 420),
                 show_speakers=show_speakers,
                 music_breaks=music_breaks,
                 include_durations=True,
@@ -4638,6 +5443,7 @@ def run_editorial_selection(
         block_map=block_map,
         model_role="editorial",
         assigned_angles=cliff_angles,
+        editorial_brief=brief,
     )
     chosen_cliff = _deduplicate_and_audit(
         cliff_cands,
@@ -4669,6 +5475,9 @@ def run_editorial_selection(
         telemetry_cb=telemetry_cb,
         audited_signatures=audited_signatures,
         rejected_records=rejected_records,
+        llm_workers=llm_workers,
+        editorial_brief=brief,
+        intro_policy_override=intro_curtain_mode_override,
     )
     chosen_short_clips.extend(chosen_cliff)
 
@@ -4697,6 +5506,7 @@ def run_editorial_selection(
             exclude_intervals=existing_cliff_ivs,
             exclude_topics=_short_topic_labels(chosen_short_clips),
             assigned_angles=_remaining_angles_for(chosen_short_clips, "short_cliffhanger"),
+            editorial_brief=brief,
         )
         more_cliff = _deduplicate_and_audit(
             esc_cliff_cands,
@@ -4717,7 +5527,7 @@ def run_editorial_selection(
             blocks=blocks,
             block_map=block_map,
             visual_bible=visual_bible,
-            allow_fallback=True,
+            allow_fallback=False,
             progress_cb=progress_cb,
             progress_range=(80.0, 84.0),
             stage_label="Auditando Shorts cliffhanger (experto)",
@@ -4729,6 +5539,9 @@ def run_editorial_selection(
             telemetry_cb=telemetry_cb,
             audited_signatures=audited_signatures,
             rejected_records=rejected_records,
+            llm_workers=llm_workers,
+            editorial_brief=brief,
+            intro_policy_override=intro_curtain_mode_override,
         )
         chosen_cliff.extend(more_cliff)
         chosen_short_clips.extend(more_cliff)
@@ -4736,7 +5549,7 @@ def run_editorial_selection(
         if len(chosen_cliff) < req_cliffhanger:
             w_msg = (
                 f"Cuota short_cliffhanger parcial ({len(chosen_cliff)}/{req_cliffhanger}): "
-                "el Juez Ciego descartó candidatos que no garantizaban contexto autónomo sin spoilers."
+                "techo blando activo; se priorizó calidad y enfoque sin rellenos."
             )
             warnings.append(w_msg)
             _emit(w_msg)
@@ -4770,6 +5583,7 @@ def run_editorial_selection(
         exclude_intervals=cliff_span_ivs,
         exclude_topics=_short_topic_labels(chosen_short_clips),
         assigned_angles=_remaining_angles_for(chosen_short_clips, "short_conclusive"),
+        editorial_brief=brief,
     )
     chosen_concl = _deduplicate_and_audit(
         concl_cands,
@@ -4801,6 +5615,9 @@ def run_editorial_selection(
         telemetry_cb=telemetry_cb,
         audited_signatures=audited_signatures,
         rejected_records=rejected_records,
+        llm_workers=llm_workers,
+        editorial_brief=brief,
+        intro_policy_override=intro_curtain_mode_override,
     )
     chosen_short_clips.extend(chosen_concl)
 
@@ -4833,6 +5650,7 @@ def run_editorial_selection(
             exclude_intervals=existing_concl_ivs,
             exclude_topics=_short_topic_labels(chosen_short_clips),
             assigned_angles=_remaining_angles_for(chosen_short_clips, "short_conclusive"),
+            editorial_brief=brief,
         )
         more_concl = _deduplicate_and_audit(
             esc_concl_cands,
@@ -4853,7 +5671,7 @@ def run_editorial_selection(
             blocks=blocks,
             block_map=block_map,
             visual_bible=visual_bible,
-            allow_fallback=True,
+            allow_fallback=False,
             progress_cb=progress_cb,
             progress_range=(96.5, 99.0),
             stage_label="Auditando Shorts conclusivos (experto)",
@@ -4865,6 +5683,9 @@ def run_editorial_selection(
             telemetry_cb=telemetry_cb,
             audited_signatures=audited_signatures,
             rejected_records=rejected_records,
+            llm_workers=llm_workers,
+            editorial_brief=brief,
+            intro_policy_override=intro_curtain_mode_override,
         )
         chosen_concl.extend(more_concl)
         chosen_short_clips.extend(more_concl)
@@ -4872,7 +5693,7 @@ def run_editorial_selection(
         if len(chosen_concl) < req_conclusive:
             w_msg = (
                 f"Cuota short_conclusive parcial ({len(chosen_concl)}/{req_conclusive}): "
-                "se priorizó no emitir rellenos ni temas clonados sin contexto autónomo."
+                "techo blando activo; se priorizó claridad y enfoque sin rellenos."
             )
             warnings.append(w_msg)
             _emit(w_msg)
@@ -4912,10 +5733,13 @@ def propose_clip_from_block(
     visual_bible: Optional[dict[str, Any]] = None,
     block_map: Optional[list[dict[str, Any]]] = None,
     blacklisted_indices: Optional[set[int]] = None,
+    editorial_brief: Optional[EditorialBrief] = None,
 ) -> ClipCandidate:
     """Create and frame a ready-to-produce ClipCandidate focused on a specific episode block."""
     if not sentences:
         raise ValueError("No hay frases transcritas disponibles.")
+
+    brief = editorial_brief or resolve_editorial_brief(profile)
 
     id_to_idx = {s.id: i for i, s in enumerate(sentences)}
     distinct_speakers = {s.speaker for s in sentences if s.speaker}
@@ -4961,6 +5785,7 @@ def propose_clip_from_block(
             visual_bible=visual_bible,
             block_map=block_map,
             model_role="editorial",
+            editorial_brief=brief,
         )
     else:
         aspect = profile.visual.medium_aspect if clip_type == "medium" else profile.visual.long_aspect
@@ -4984,6 +5809,7 @@ def propose_clip_from_block(
             show_speakers=show_speakers,
             blacklisted_indices=blocked,
             visual_bible=visual_bible,
+            editorial_brief=brief,
         )
         if not cands:
             cands = []
@@ -5027,7 +5853,10 @@ def propose_clip_from_block(
         if not cand.original_title:
             cand.original_title = cand.metadata.titles[0] if cand.metadata.titles else cand.slug
 
-    if profile.intro_curtain.enabled:
+    eff_intro_mode = getattr(profile.intro_curtain, "mode", None) or (
+        "auto_if_needed" if profile.intro_curtain.enabled else "off"
+    )
+    if eff_intro_mode in ("auto_if_needed", "always"):
         ic_script = generate_intro_curtain_script(
             cand,
             profile,
@@ -5035,9 +5864,12 @@ def propose_clip_from_block(
             llm,
             sentences=sentences,
             id_to_idx=id_to_idx,
+            editorial_brief=brief,
         )
         cand.intro_curtain_enabled = True
+        cand.intro_curtain_presentation = getattr(profile.intro_curtain, "presentation_mode", "tts_curtain")
         cand.intro_curtain_text = ic_script["spoken_hook"]
+        cand.intro_curtain_banner_text = ic_script.get("visual_context_banner") or ic_script["spoken_hook"]
         cand.intro_curtain_phrases = ic_script["phrases"]
         cand.intro_curtain_badge = ic_script["badge"]
 
@@ -5045,3 +5877,160 @@ def propose_clip_from_block(
     cand.enabled = True
     cand.output_filename = format_output_filename(cand.score, cand.clip_type, cand.metadata.titles[0] if cand.metadata.titles else cand.slug)
     return cand
+
+
+def prepare_content_creation_context(
+    sentences: list[SentenceSegment],
+    episode_name: str,
+    profile: PodcasterProfile,
+    llm: Optional[OpenRouterClient],
+    user_focus_prompt: str = "",
+) -> tuple[dict[str, str], dict[str, Any], ClipMetadata]:
+    """Dedicated editorial analysis for original 'content_creation' voiceovers (no clipping, no podcast contamination)."""
+    brief = resolve_editorial_brief(profile, user_focus_prompt=user_focus_prompt)
+    fallback_title = (episode_name or profile.name or "Vídeo original").strip()
+    fallback_summary = " ".join(s.text.strip() for s in sentences[:3]).strip()[:260]
+    fallback_bible: dict[str, Any] = {
+        "episode_topic": fallback_title,
+        "era_or_setting": "",
+        "niche_category": "otro",
+        "narrative_spine": fallback_summary,
+        "proper_nouns": [],
+        "visual_style": profile.visual.visual_tone,
+        "prefer_historical_archive": False,
+        "forbidden_anachronisms": [],
+        "concrete_filmable_motifs": [],
+        "fallback_query": "cinematic atmospheric scene",
+        "user_focus_directive": brief.summary_label() if brief.has_custom_focus else "",
+        "visual_mood": brief.format_visual_mood_hint(),
+    }
+    fallback_meta = ClipMetadata(
+        titles=[fallback_title],
+        description=fallback_summary,
+        hashtags=[],
+        thumbnail_text=fallback_title.upper()[:28],
+        hook_text=" ".join(fallback_summary.split()[:6]),
+        chapters=[],
+    )
+    if not sentences or llm is None:
+        return {}, fallback_bible, fallback_meta
+
+    if len(sentences) <= 220:
+        sample_sents = sentences
+    else:
+        target_n = 220
+        step = (len(sentences) - 1) / float(max(1, target_n - 1))
+        idxs = sorted({min(len(sentences) - 1, int(round(k * step))) for k in range(target_n)})
+        sample_sents = [sentences[i] for i in idxs]
+
+    all_tokens: list[str] = []
+    for sent in sentences:
+        all_tokens.extend(_normalize_glossary_token(sent.text).split())
+
+    sys_prompt = (
+        "Eres Director Creativo Visual y Lingüista para creadores de contenido audiovisual (vídeos narrados con locución completa).\n"
+        "El usuario te entrega la transcripción de una LOCUCIÓN COMPLETA para montar un ÚNICO vídeo entero (NO es un podcast ni hay recortes).\n"
+        "Tu misión es:\n"
+        "1. Detectar únicamente nombres propios o términos técnicos mal transcritos fonéticamente por Whisper y construir 'glossary'.\n"
+        "2. Definir la Biblia Visual ('visual_bible') del vídeo completo acorde al tema real de la locución.\n"
+        "3. Proponer título, resumen y hook fieles al guion completo (sin mencionar 'podcast', 'episodio' ni 'Spotify/iVoox').\n"
+        "Responde exclusivamente en JSON válido."
+    )
+    usr_prompt = (
+        f"{_profile_editorial_context(profile, brief)}\n"
+        f"Título provisional del archivo: {fallback_title}\n"
+        f"Tono visual deseado: {profile.visual.visual_tone}\n"
+        f"Ambiente visual recomendado: {brief.format_visual_mood_hint()}\n\n"
+        f"TRANSCRIPCIÓN COMPLETA DE LA LOCUCIÓN:\n{_format_sentences_block(sample_sents)}\n\n"
+        "Devuelve JSON exactamente con:\n"
+        "{\n"
+        '  "video_topic": "Tema central del vídeo en 1 frase clara",\n'
+        '  "era_or_setting": "Época, entorno o escenario real del relato",\n'
+        '  "niche_category": "historia | tecnologia | negocios | ciencia | cultura | actualidad | tutorial | otro",\n'
+        '  "narrative_spine": "Resumen breve del hilo conductor completo de inicio a fin",\n'
+        '  "proper_nouns": ["Hasta 16 nombres propios, lugares o términos clave reales del guion"],\n'
+        '  "glossary": {"texto_erroneo_literal": "forma_correcta_real"},\n'
+        '  "titles": ["Título principal atractivo", "Alternativa 2", "Alternativa 3"],\n'
+        '  "summary": "Resumen en 1-2 frases del vídeo completo",\n'
+        '  "hook_text": "Gancho visual corto máx 7 palabras",\n'
+        '  "hashtags": ["#tema", "#video"],\n'
+        '  "visual_bible": {\n'
+        '    "visual_style": "Descripción visual en inglés para guiar las imágenes/planos",\n'
+        '    "prefer_historical_archive": true/false,\n'
+        '    "forbidden_anachronisms": ["elementos visuales anacrónicos en inglés"],\n'
+        '    "concrete_filmable_motifs": ["6-8 escenas reales filmables en inglés de 2-5 palabras"],\n'
+        '    "fallback_query": "Query limpia en inglés de 2-4 palabras"\n'
+        "  }\n"
+        "}"
+    )
+    try:
+        resp = llm.chat_json("editorial", sys_prompt, usr_prompt, temperature=0.15, max_tokens=2400, stage="content_context")
+    except Exception:
+        return {}, fallback_bible, fallback_meta
+
+    raw_gloss = resp.get("glossary") or {}
+    glossary: dict[str, str] = {}
+    if isinstance(raw_gloss, dict):
+        for k, v in raw_gloss.items():
+            k_clean = " ".join(str(k).strip().split())
+            v_clean = " ".join(str(v).strip().split())
+            k_parts = _normalize_glossary_token(k_clean).split()
+            if (
+                k_clean
+                and v_clean
+                and k_parts
+                and k_clean.lower() != v_clean.lower()
+                and _normalize_glossary_token(k_clean) != _normalize_glossary_token(v_clean)
+                and len(k_clean) <= 48
+                and len(v_clean) <= 56
+                and len(k_parts) <= 5
+                and len(v_clean.split()) <= 6
+                and _phrase_exists_in_tokens(k_parts, all_tokens)
+            ):
+                glossary[k_clean] = v_clean
+
+    bible = resp.get("visual_bible") or {}
+    if not isinstance(bible, dict):
+        bible = {}
+    bible.setdefault("episode_topic", str(resp.get("video_topic") or fallback_title))
+    bible.setdefault("era_or_setting", str(resp.get("era_or_setting") or ""))
+    bible.setdefault("niche_category", str(resp.get("niche_category") or "otro"))
+    if resp.get("narrative_spine") and not bible.get("narrative_spine"):
+        bible["narrative_spine"] = str(resp.get("narrative_spine") or "").strip()
+    raw_pn = bible.get("proper_nouns") or resp.get("proper_nouns") or []
+    bible["proper_nouns"] = (
+        [
+            " ".join(str(x).strip().split())
+            for x in raw_pn
+            if str(x).strip() and len(" ".join(str(x).strip().split())) <= 48
+        ][:16]
+        if isinstance(raw_pn, list)
+        else []
+    )
+    bible.setdefault("visual_style", profile.visual.visual_tone)
+    bible.setdefault("prefer_historical_archive", False)
+    bible.setdefault("forbidden_anachronisms", [])
+    bible.setdefault("concrete_filmable_motifs", [])
+    fb_q = " ".join(str(bible.get("fallback_query") or "").strip().split())
+    if not fb_q:
+        fb_q = "cinematic atmospheric scene"
+    elif len(fb_q.split()) > 4:
+        fb_q = " ".join(fb_q.split()[:4])
+    bible["fallback_query"] = fb_q
+    bible["user_focus_directive"] = brief.summary_label() if brief.has_custom_focus else ""
+    bible["visual_mood"] = brief.format_visual_mood_hint()
+
+    titles = [str(t).strip() for t in (resp.get("titles") or []) if str(t).strip()][:3] or [fallback_title]
+    summary = str(resp.get("summary") or fallback_summary).strip()
+    hook_words = str(resp.get("hook_text") or titles[0]).strip().split()
+    hook_text = _clean_trailing_hook_words(" ".join(hook_words[:7]))
+    hashtags = [str(h).strip() for h in (resp.get("hashtags") or []) if str(h).strip()][:6]
+    meta = ClipMetadata(
+        titles=titles,
+        description=summary,
+        hashtags=hashtags,
+        thumbnail_text=titles[0].upper()[:28],
+        hook_text=hook_text,
+        chapters=[],
+    )
+    return glossary, bible, meta

@@ -21,21 +21,28 @@ from faster_whisper import WhisperModel
 from backend.config import Settings, get_settings
 from backend.core.audio_analyzer import get_audio_duration
 from backend.core.diagnostics import resolve_whisper_runtime
+from backend.core.fs_utils import atomic_write_text
 from backend.models.job import SentenceSegment, WordTimestamp
 
 
 _MODEL_LOCK = threading.Lock()
-_MODEL_CACHE: dict[tuple[str, str, str], WhisperModel] = {}
+_MODEL_CACHE: dict[tuple[str, str, str, int], WhisperModel] = {}
 
 
 def get_whisper_model(
     model_name: str,
     settings: Optional[Settings] = None,
+    cpu_threads_override: Optional[int] = None,
 ) -> WhisperModel:
-    """Load and cache a WhisperModel using safe runtime device resolution and bounded CPU threads."""
+    """Load and cache a WhisperModel using safe runtime device resolution and configurable CPU threads."""
     cfg = settings or get_settings()
     rt = resolve_whisper_runtime(cfg)
-    key = (model_name, rt["resolved_device"], rt["resolved_compute_type"])
+    eff_threads = (
+        max(1, int(cpu_threads_override))
+        if cpu_threads_override is not None
+        else min(4, max(2, (os.cpu_count() or 4) // 2))
+    )
+    key = (model_name, rt["resolved_device"], rt["resolved_compute_type"], eff_threads if rt["resolved_device"] == "cpu" else 0)
     with _MODEL_LOCK:
         if key not in _MODEL_CACHE:
             kwargs: dict[str, Any] = {
@@ -43,8 +50,7 @@ def get_whisper_model(
                 "compute_type": rt["resolved_compute_type"],
             }
             if rt["resolved_device"] == "cpu":
-                # Bound CPU threads so Whisper runs steadily without saturating or overheating the host
-                kwargs["cpu_threads"] = min(4, max(2, (os.cpu_count() or 4) // 2))
+                kwargs["cpu_threads"] = eff_threads
                 kwargs["num_workers"] = 1
             _MODEL_CACHE[key] = WhisperModel(model_name, **kwargs)
         return _MODEL_CACHE[key]
@@ -108,9 +114,7 @@ def save_cached_draft(cache_key: str, payload: dict[str, Any], settings: Optiona
     cfg = settings or get_settings()
     cdir = cfg.base_dir / "cache" / "transcripts"
     cdir.mkdir(parents=True, exist_ok=True)
-    tmp = cdir / f"{cache_key}.json.tmp"
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(cdir / f"{cache_key}.json")
+    atomic_write_text(cdir / f"{cache_key}.json", json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def unload_whisper_models() -> None:
@@ -203,7 +207,18 @@ def apply_glossary_to_words(
                 rep_tokens = right_phrase.split()
                 if out and len(rep_tokens) >= 2:
                     prev_norm = _normalize_glossary_token(out[-1].word)
-                    if prev_norm and _normalize_glossary_token(rep_tokens[0]) == prev_norm:
+                    first_norm = _normalize_glossary_token(rep_tokens[0])
+                    _def_articles = {"el", "la", "los", "las"}
+                    if prev_norm and first_norm == prev_norm:
+                        if not out[-1].word[0].isupper() and rep_tokens[0][0].isupper():
+                            out[-1].word = rep_tokens[0]
+                        rep_tokens = rep_tokens[1:]
+                    elif (
+                        prev_norm in _def_articles
+                        and first_norm in _def_articles
+                        and not out[-1].word.strip().endswith((".", "!", "?", ","))
+                    ):
+                        out[-1].word = rep_tokens[0]
                         rep_tokens = rep_tokens[1:]
                 if rep_tokens and trailing and not rep_tokens[-1].endswith(tuple(".,;:!?")):
                     rep_tokens[-1] = rep_tokens[-1] + trailing
@@ -366,6 +381,7 @@ def _merge_orphan_fragments(sentences: list[SentenceSegment]) -> list[SentenceSe
                     update={
                         "start": round(cur.start, 3),
                         "text": f"{txt} {nxt.text.strip()}".strip(),
+                        "words": [*(cur.words or []), *(nxt.words or [])],
                     }
                 )
                 changed = True
@@ -386,6 +402,7 @@ def _merge_orphan_fragments(sentences: list[SentenceSegment]) -> list[SentenceSe
                     update={
                         "end": round(max(prev.end, cur.end), 3),
                         "text": f"{prev.text.strip()} {txt}".strip(),
+                        "words": [*(prev.words or []), *(cur.words or [])],
                     }
                 )
                 changed = True
@@ -406,6 +423,7 @@ def _merge_orphan_fragments(sentences: list[SentenceSegment]) -> list[SentenceSe
                     update={
                         "end": round(max(prev.end, cur.end), 3),
                         "text": f"{prev.text.strip()} {txt}".strip(),
+                        "words": [*(prev.words or []), *(cur.words or [])],
                     }
                 )
                 changed = True
@@ -427,11 +445,16 @@ def transcribe_draft(
     language: Optional[str] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     settings: Optional[Settings] = None,
+    cpu_threads_override: Optional[int] = None,
 ) -> tuple[list[SentenceSegment], str]:
     """Pass 1: Fast local transcription with VAD across the full podcast -> fine-grained [S####]."""
     cfg = settings or get_settings()
     total_dur = max(1.0, get_audio_duration(audio_path, cfg))
-    model = get_whisper_model(cfg.whisper_draft_model, cfg)
+    model = get_whisper_model(
+        cfg.whisper_draft_model,
+        cfg,
+        cpu_threads_override=cpu_threads_override,
+    )
 
     if progress_cb:
         progress_cb(2.0, f"Cargando modelo Whisper borrador ({cfg.whisper_draft_model})...")
@@ -475,12 +498,18 @@ def transcribe_draft(
             seg_words or None,
         )
         for s_start, s_end, s_text in pieces:
+            piece_words = [
+                w
+                for w in seg_words
+                if w.start >= s_start - 0.05 and w.end <= s_end + 0.08
+            ]
             sentences.append(
                 SentenceSegment(
                     id=f"S{idx:04d}",
                     start=round(s_start, 3),
                     end=round(max(s_start + 0.05, s_end), 3),
                     text=s_text,
+                    words=piece_words,
                 )
             )
             idx += 1
@@ -772,6 +801,7 @@ def transcribe_clip_precision(
     settings: Optional[Settings] = None,
     reference_sentences: Optional[list[SentenceSegment]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    cpu_threads_override: Optional[int] = None,
 ) -> tuple[list[WordTimestamp], list[SentenceSegment]]:
     """Pass 2: Precision word-level transcription with hallucination detection, retry, and Pass 1 fallback."""
     cfg = settings or get_settings()
@@ -831,7 +861,11 @@ def transcribe_clip_precision(
             raise RuntimeError(f"FFmpeg falló extrayendo tramo para Pasada 2: {proc.stderr.strip()}")
 
         rt = resolve_whisper_runtime(cfg)
-        model = get_whisper_model(cfg.whisper_precision_model, cfg)
+        model = get_whisper_model(
+            cfg.whisper_precision_model,
+            cfg,
+            cpu_threads_override=cpu_threads_override,
+        )
         primary_beam = 1 if rt["resolved_device"] == "cpu" else 3
 
         # Attempt 1: Precision with anti-hallucination parameters (beam=1 on CPU for ~2.5x speed without CPU spike)
@@ -932,6 +966,7 @@ def transcribe_spans_precision(
     settings: Optional[Settings] = None,
     reference_sentences: Optional[list[SentenceSegment]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    cpu_threads_override: Optional[int] = None,
 ) -> list[WordTimestamp]:
     """Run Pass 2 precision Whisper across one or more narrative spans, validating each span."""
     ordered = sorted((max(0.0, float(s)), max(float(s) + 0.1, float(e))) for s, e in spans)
@@ -967,6 +1002,7 @@ def transcribe_spans_precision(
             settings=settings,
             reference_sentences=reference_sentences,
             progress_cb=_on_span_pct if progress_cb is not None else None,
+            cpu_threads_override=cpu_threads_override,
         )
         all_words.extend(w_list)
         done_dur += span_d
@@ -976,6 +1012,43 @@ def transcribe_spans_precision(
     deduped: list[WordTimestamp] = []
     for w in all_words:
         if deduped and abs(w.start - deduped[-1].start) < 0.08 and w.word.lower() == deduped[-1].word.lower():
+            continue
+        deduped.append(w)
+    return deduped
+
+
+def words_from_draft_sentences(
+    sentences: list[SentenceSegment],
+    spans: list[tuple[float, float]],
+) -> list[WordTimestamp]:
+    """Reconstruct word timestamps inside `spans` from Pass-1 sentences without running slow Pass-2 Whisper."""
+    ordered = sorted((max(0.0, float(s)), max(float(s) + 0.1, float(e))) for s, e in spans)
+    if not ordered:
+        return []
+
+    out: list[WordTimestamp] = []
+    for sent in sentences:
+        in_span = any(sent.end > s_start and sent.start < s_end for s_start, s_end in ordered)
+        if not in_span:
+            continue
+        if sent.words:
+            for w in sent.words:
+                if any(w.end > s_start - 0.02 and w.start < s_end + 0.02 for s_start, s_end in ordered):
+                    out.append(w)
+        else:
+            tokens = [tok for tok in (sent.text or "").split() if tok.strip()]
+            if not tokens:
+                continue
+            step = max(0.04, (sent.end - sent.start) / len(tokens))
+            for i, tok in enumerate(tokens):
+                ws = round(sent.start + i * step, 3)
+                we = round(max(ws + 0.02, min(sent.end, ws + step * 0.92)), 3)
+                out.append(WordTimestamp(word=tok, start=ws, end=we, probability=0.95))
+
+    out.sort(key=lambda w: w.start)
+    deduped: list[WordTimestamp] = []
+    for w in out:
+        if deduped and abs(w.start - deduped[-1].start) < 0.04 and w.word.lower() == deduped[-1].word.lower():
             continue
         deduped.append(w)
     return deduped

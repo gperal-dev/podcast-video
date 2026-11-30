@@ -7,6 +7,7 @@ import io
 import json
 import re
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -15,6 +16,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 from backend.config import Settings, get_settings
 from backend.core.archive_fetcher import ArchiveFetcher, is_strictly_public_domain
+from backend.core.fs_utils import atomic_replace, atomic_write_text
 from backend.core.openrouter_client import OpenRouterClient
 from backend.models.profile import AspectRatio, DEFAULT_MEDIA_PROVIDERS
 
@@ -91,8 +93,13 @@ def _build_contact_sheet(thumb_bytes_list: list[bytes]) -> bytes:
 class StockFetcher:
     """Downloads, VLM-verifies, and caches orientation-strict HD stock & verified PD archive assets."""
 
-    def __init__(self, settings: Optional[Settings] = None) -> None:
+    def __init__(
+        self,
+        settings: Optional[Settings] = None,
+        episode_scope: Optional[str] = None,
+    ) -> None:
         self.settings = settings or get_settings()
+        self.episode_scope = (episode_scope or "").strip() or None
         self.cache_dir = self.settings.cache_stock_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.cache_dir / "index.json"
@@ -110,7 +117,7 @@ class StockFetcher:
         return {}
 
     def _save_index(self) -> None:
-        self.index_path.write_text(json.dumps(self._index, indent=2), encoding="utf-8")
+        atomic_write_text(self.index_path, json.dumps(self._index, indent=2), encoding="utf-8")
 
     def _find_cached_asset(
         self,
@@ -119,15 +126,19 @@ class StockFetcher:
         orientation: str,
         used_ids: set[str],
         allowed_providers: Optional[set[str]] = None,
+        episode_scope: Optional[str] = None,
     ) -> Optional[tuple[str, Path, Optional[dict[str, Any]]]]:
         tokens = set(re.findall(r"[a-z0-9]+", query.lower()))
         best_score = 0
         best_hit: Optional[tuple[str, Path, Optional[dict[str, Any]]]] = None
         allowed = allowed_providers or set(DEFAULT_MEDIA_PROVIDERS)
+        active_scope = (episode_scope if episode_scope is not None else self.episode_scope) or None
 
         with _CACHE_LOCK:
             for asset_id, meta in self._index.items():
                 if asset_id in used_ids:
+                    continue
+                if active_scope is not None and meta.get("episode_scope") != active_scope:
                     continue
                 prov = str(meta.get("provider") or "pexels")
                 if prov not in allowed:
@@ -219,18 +230,19 @@ class StockFetcher:
         }
 
     def _download_file(self, url: str, dest: Path) -> bool:
+        tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:6]}.part")
         try:
             with httpx.stream("GET", url, timeout=30.0, follow_redirects=True) as resp:
                 if resp.status_code != 200:
                     return False
-                tmp = dest.with_suffix(dest.suffix + ".part")
                 with tmp.open("wb") as fh:
                     for chunk in resp.iter_bytes(chunk_size=65536):
                         if chunk:
                             fh.write(chunk)
-                tmp.replace(dest)
+                atomic_replace(tmp, dest)
                 return dest.exists() and dest.stat().st_size > 2048
         except Exception:
+            tmp.unlink(missing_ok=True)
             return False
 
     def _register_asset(
@@ -244,7 +256,9 @@ class StockFetcher:
         width: int,
         height: int,
         audit: Optional[dict[str, Any]] = None,
+        episode_scope: Optional[str] = None,
     ) -> Path:
+        active_scope = (episode_scope if episode_scope is not None else self.episode_scope) or None
         with _CACHE_LOCK:
             entry: dict[str, Any] = {
                 "provider": provider,
@@ -255,6 +269,8 @@ class StockFetcher:
                 "width": width,
                 "height": height,
             }
+            if active_scope is not None:
+                entry["episode_scope"] = active_scope
             if audit:
                 entry["audit"] = audit
             self._index[asset_id] = entry
@@ -569,10 +585,10 @@ class StockFetcher:
         sys_prompt = (
             "Eres Supervisor Visual de cine documental y montaje vertical. Ves un mosaico numerado (1..N) de candidatos.\n"
             "Elige el candidato que MEJOR ilustra lo que dice el locutor en ese instante, con encuadre limpio, sin marcas de agua, sin texto molesto "
-            "y 100% coherente con la época y el tono del episodio.\n"
-            "REGLA ESTRICTA DE ÉPOCA Y RELEVANCIA: Si la época es histórica (ej. años 30-40 / Segunda Guerra Mundial) y TODOS los candidatos muestran "
-            "elementos anacrónicos evidentes (coches modernos, aviones reactores comerciales, smartphones, pantallas digitales) o no tienen ninguna relación con el tema, "
-            "DEVUELVE `selected=0` y sugiere un `refined_query` histórico o atmosférico muy concreto en INGLÉS de 2 a 4 palabras. Responde en JSON estricto."
+            "y 100% coherente con la época, el tono y la estética visual descrita para el episodio.\n"
+            "REGLA ESTRICTA DE COHERENCIA Y RELEVANCIA: Si el episodio pertenece a una época o estética concreta y TODOS los candidatos muestran "
+            "elementos anacrónicos evidentes respecto a esa ambientación (pantallas modernas en tema histórico, oficinas actuales, etc.) o no tienen ninguna relación ni atmosférica ni temática con el audio, "
+            "DEVUELVE `selected=0` y sugiere un `refined_query` visual o atmosférico neutro muy concreto en INGLÉS de 2 a 4 palabras acorde con esa época y el audio. Responde en JSON estricto."
         )
         usr_text = (
             f"{bible_str}\n"
@@ -600,6 +616,7 @@ class StockFetcher:
         cand: dict[str, Any],
         query: str,
         orientation: str,
+        episode_scope: Optional[str] = None,
     ) -> Optional[tuple[str, Path, str, Optional[dict[str, Any]]]]:
         if cand["provider"] in ("wikimedia_commons", "internet_archive"):
             res = self.archive_fetcher.download_verified_candidate(
@@ -620,6 +637,7 @@ class StockFetcher:
                 int(cand["width"]),
                 int(cand["height"]),
                 audit=audit,
+                episode_scope=episode_scope,
             )
             return aid, path, mtype, audit
 
@@ -638,8 +656,8 @@ class StockFetcher:
         if cached:
             cpath = self.cache_dir / str(cached.get("filename", ""))
             if cpath.exists() and cpath.stat().st_size > 2048:
-                cached_audit = cached.get("audit")
-                return aid, cpath, cand["media_type"], (cached_audit if isinstance(cached_audit, dict) else audit)
+                # Re-use downloaded media bytes without leaking a previous episode's cached_audit query
+                return aid, cpath, cand["media_type"], audit
 
         fname = f"{aid}{cand['ext']}"
         dest = self.cache_dir / fname
@@ -654,6 +672,7 @@ class StockFetcher:
                 int(cand["width"]),
                 int(cand["height"]),
                 audit=audit,
+                episode_scope=episode_scope,
             )
             return aid, dest, cand["media_type"], audit
         return None
@@ -671,6 +690,8 @@ class StockFetcher:
         enable_vlm: bool = True,
         allow_archive: bool = False,
         allowed_providers: Optional[list[str]] = None,
+        episode_scope: Optional[str] = None,
+        contextual_broll_query: str = "",
     ) -> Optional[tuple[str, Path, str, Optional[dict[str, Any]]]]:
         """Fetch an orientation-strict HD asset from allowed providers, verified for free license & VLM relevance."""
         used = used_ids if used_ids is not None else set()
@@ -678,15 +699,18 @@ class StockFetcher:
         orientation = _target_orientation(aspect_ratio)
         bible = visual_bible or {}
         clean_query = _sanitize_query(query, forbidden)
+        ctx_broll_q = _sanitize_query(contextual_broll_query, forbidden)
         fallback_q = _sanitize_query(str(bible.get("fallback_query") or "cinematic dramatic atmosphere"), forbidden)
 
         active_providers = set(allowed_providers) if allowed_providers is not None else set(DEFAULT_MEDIA_PROVIDERS)
         archive_providers = active_providers & {"wikimedia_commons", "internet_archive"}
         allow_pexels = "pexels" in active_providers
         allow_pixabay = "pixabay" in active_providers
-        vlm_used = False
+        vlm_checks = 0
+        max_vlm_checks = 2
+        effective_scope = episode_scope if episode_scope is not None else self.episode_scope
 
-        # 0. Always check verified HD local cache first ($0.00, deduplicated by used_ids)
+        # 0. Always check verified HD local cache first ($0.00, deduplicated by used_ids and scoped by episode)
         cache_types = ["photo", "video"] if prefer_type == "archive_media" else [("photo" if prefer_type == "photo" else "video")]
         if clean_query:
             for ctype in cache_types:
@@ -696,6 +720,7 @@ class StockFetcher:
                     orientation,
                     used,
                     allowed_providers=active_providers,
+                    episode_scope=effective_scope,
                 )
                 if hit0:
                     used.add(hit0[0])
@@ -716,12 +741,12 @@ class StockFetcher:
                 q_toks = {w for w in re.findall(r"[a-z0-9]+", clean_query.lower()) if len(w) >= 4}
                 lbl_toks = set(re.findall(r"[a-z0-9]+", str(chosen.get("label") or "").lower()))
                 obvious_hit = len(arch_cands) <= 2 or (len(q_toks) > 0 and len(q_toks & lbl_toks) >= min(2, len(q_toks)))
-                if enable_vlm and llm and not vlm_used and not obvious_hit:
-                    vlm_used = True
+                if enable_vlm and llm and vlm_checks < max_vlm_checks and not obvious_hit:
+                    vlm_checks += 1
                     picked, _ = self._vlm_pick_best_candidate(arch_cands, clean_query, spoken_context, bible, llm)
                     if picked:
                         chosen = picked
-                dl = self._download_candidate(chosen, clean_query, orientation)
+                dl = self._download_candidate(chosen, clean_query, orientation, episode_scope=effective_scope)
                 if dl:
                     used.add(dl[0])
                     return dl
@@ -735,6 +760,8 @@ class StockFetcher:
         words = clean_query.split()
         if len(words) > 3:
             queries_to_try.append(" ".join(words[:3]))
+        if ctx_broll_q and ctx_broll_q not in queries_to_try:
+            queries_to_try.append(ctx_broll_q)
         if fallback_q not in queries_to_try:
             queries_to_try.append(fallback_q)
 
@@ -747,7 +774,7 @@ class StockFetcher:
                 continue
             tried.add(q)
 
-            # Check local HD cache on shortened/fallback queries too
+            # Check local HD cache on shortened/fallback queries too (strictly scoped by episode)
             mtype = "photo" if prefer_type == "photo" else "video"
             hit = self._find_cached_asset(
                 q,
@@ -755,6 +782,7 @@ class StockFetcher:
                 orientation,
                 used,
                 allowed_providers=active_providers,
+                episode_scope=effective_scope,
             )
             if hit:
                 used.add(hit[0])
@@ -791,8 +819,8 @@ class StockFetcher:
             if not cands:
                 continue
 
-            if enable_vlm and llm and not vlm_used and q != fallback_q:
-                vlm_used = True
+            if enable_vlm and llm and vlm_checks < max_vlm_checks and (q != fallback_q or bool(spoken_context.strip())):
+                vlm_checks += 1
                 picked, refined_q = self._vlm_pick_best_candidate(cands, q, spoken_context, bible, llm)
                 if picked is None:
                     if archive_providers and bible.get("prefer_historical_archive"):
@@ -803,7 +831,12 @@ class StockFetcher:
                             allowed_providers=archive_providers,
                         )
                         if arch_fb:
-                            dl_arch = self._download_candidate(arch_fb[0], refined_q or q, orientation)
+                            dl_arch = self._download_candidate(
+                                arch_fb[0],
+                                refined_q or q,
+                                orientation,
+                                episode_scope=effective_scope,
+                            )
                             if dl_arch:
                                 used.add(dl_arch[0])
                                 return dl_arch
@@ -814,7 +847,7 @@ class StockFetcher:
             else:
                 chosen = cands[0]
 
-            dl = self._download_candidate(chosen, q, orientation)
+            dl = self._download_candidate(chosen, q, orientation, episode_scope=effective_scope)
             if dl:
                 used.add(dl[0])
                 return dl

@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import uuid
 import wave
 from typing import Any, Optional
 
@@ -27,6 +28,7 @@ import httpx
 
 from backend.config import Settings, get_settings
 from backend.core.audio_analyzer import get_audio_duration
+from backend.core.fs_utils import atomic_replace
 from backend.models.profile import PodcasterProfile
 
 logger = logging.getLogger(__name__)
@@ -266,13 +268,17 @@ def _ensure_piper_model(voice: str, settings: Settings) -> Optional[tuple[Path, 
             cfg_resp.raise_for_status()
             cfg_path.write_bytes(cfg_resp.content)
 
-            tmp_onnx = onnx_path.with_suffix(".onnx.tmp")
-            with http.stream("GET", onnx_url) as r:
-                r.raise_for_status()
-                with tmp_onnx.open("wb") as f:
-                    for chunk in r.iter_bytes(65536):
-                        f.write(chunk)
-            tmp_onnx.replace(onnx_path)
+            tmp_onnx = onnx_path.with_name(f".{onnx_path.name}.{uuid.uuid4().hex[:6]}.tmp")
+            try:
+                with http.stream("GET", onnx_url) as r:
+                    r.raise_for_status()
+                    with tmp_onnx.open("wb") as f:
+                        for chunk in r.iter_bytes(65536):
+                            f.write(chunk)
+                atomic_replace(tmp_onnx, onnx_path)
+            except Exception:
+                tmp_onnx.unlink(missing_ok=True)
+                raise
         return onnx_path, cfg_path
     except Exception as exc:
         logger.warning(f"No se pudo descargar modelo Piper ({chosen}): {exc}")
@@ -416,7 +422,7 @@ def _apply_atempo_wav(wav_path: Path, tempo: float, settings: Settings) -> float
     if not settings.ffmpeg_path:
         return get_audio_duration(wav_path, settings)
     safe_t = max(1.01, min(1.25, float(tempo)))
-    tmp_out = wav_path.with_suffix(".tempo.wav")
+    tmp_out = wav_path.with_name(f".{wav_path.name}.{uuid.uuid4().hex[:6]}.tempo.wav")
     cmd = [
         str(settings.ffmpeg_path),
         "-y",
@@ -432,11 +438,12 @@ def _apply_atempo_wav(wav_path: Path, tempo: float, settings: Settings) -> float
         "pcm_s16le",
         str(tmp_out),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if proc.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 1024:
-        tmp_out.replace(wav_path)
-    elif tmp_out.exists():
-        tmp_out.unlink()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if proc.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 1024:
+            atomic_replace(tmp_out, wav_path)
+    finally:
+        tmp_out.unlink(missing_ok=True)
     return get_audio_duration(wav_path, settings)
 
 

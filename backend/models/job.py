@@ -7,14 +7,30 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-from backend.models.profile import AspectRatio, CustomImage, ImageDisplayMode, MediaProviderId
+from backend.models.profile import (
+    AspectRatio,
+    ContentAspectMode,
+    ContentFocusPreset,
+    CustomImage,
+    FocusStrictness,
+    ImageDisplayMode,
+    ImageSourceMode,
+    IntroCurtainMode,
+    IntroCurtainPresentation,
+    MediaProviderId,
+    ProjectType,
+    RenderPolicy,
+)
 
 
-ClipType = Literal["short_cliffhanger", "short_conclusive", "medium", "long"]
+ClipType = Literal["short_cliffhanger", "short_conclusive", "medium", "long", "full_content"]
+ShotReviewStatus = Literal["green", "yellow", "red"]
 ExecutionMode = Literal["auto", "semi_auto", "review_before_render"]
+PerformanceMode = Literal["eco", "balanced", "turbo"]
 JobStatus = Literal[
     "queued",
     "running",
+    "paused",
     "awaiting_topic_selection",
     "awaiting_review",
     "completed",
@@ -39,6 +55,7 @@ class SentenceSegment(BaseModel):
     end: float
     text: str
     speaker: Optional[str] = None
+    words: list[WordTimestamp] = Field(default_factory=list)
 
 
 class WordTimestamp(BaseModel):
@@ -125,16 +142,28 @@ class StoryboardShot(BaseModel):
         "archive_media",
         "title_card",
         "quote_card",
+        "manual_empty",
     ]
     custom_image_id: Optional[str] = None
     custom_image_filename: Optional[str] = None
     display_mode: ImageDisplayMode = "fullscreen_zoom"
     stock_query: str = ""
+    contextual_broll_query: str = ""
     stock_asset_id: Optional[str] = None
     local_media_path: Optional[str] = None
     card_title: str = ""
     card_subtitle: str = ""
     reason: str = ""
+    spoken_text: str = ""
+    visual_suggestion: str = ""
+    review_status: ShotReviewStatus = "green"
+    review_note: str = ""
+    ai_requested_visual: str = ""
+    ai_decision_badge: str = ""
+    ai_cost_usd: float = 0.0
+    image_history: list[dict[str, Any]] = Field(default_factory=list)
+    image_redo: list[dict[str, Any]] = Field(default_factory=list)
+    ai_decision_detail: str = ""
 
 
 class StoryboardPlan(BaseModel):
@@ -154,6 +183,20 @@ class EditableSubtitleLine(BaseModel):
     end: float
     text: str
     speaker: Optional[str] = None
+
+
+class ContentHookConfig(BaseModel):
+    """Optional standalone opening hook for content_creation videos (reviewed in Bandeja)."""
+
+    enabled: bool = False
+    suggested_text: str = ""
+    text: str = ""
+    audio_mode: Literal["none", "recorded", "uploaded", "ai_tts"] = "none"
+    audio_path: Optional[str] = None
+    audio_duration_sec: float = 0.0
+    visual_mode: Literal["standard_design", "custom_image"] = "standard_design"
+    image_path: Optional[str] = None
+    style_override: Optional[dict[str, Any]] = None
 
 
 class ClipCandidate(BaseModel):
@@ -192,16 +235,23 @@ class ClipCandidate(BaseModel):
 
     # Intro / Outro AI Curtains
     intro_curtain_enabled: Optional[bool] = None
+    intro_curtain_presentation: Optional[IntroCurtainPresentation] = None
     intro_curtain_text: str = ""
+    intro_curtain_banner_text: str = ""
     intro_curtain_phrases: list[str] = Field(default_factory=list)
     intro_curtain_badge: str = ""
     intro_curtain_audio_path: Optional[str] = None
     intro_curtain_duration_sec: float = 0.0
     intro_curtain_word_timings: list[dict[str, Any]] = Field(default_factory=list)
+    truncated_ending: bool = False
+    diarization_confidence: Optional[float] = None
 
     outro_curtain_enabled: Optional[bool] = None
     outro_curtain_audio_path: Optional[str] = None
     outro_curtain_duration_sec: float = 0.0
+
+    # Optional separate opening hook for content_creation projects
+    content_hook: Optional[ContentHookConfig] = None
 
     # Populated during Phase 3 (Audio & EDL)
     precision_words: list[WordTimestamp] = Field(default_factory=list)
@@ -221,6 +271,7 @@ class ClipCandidate(BaseModel):
     thumbnail_path: Optional[str] = None
     output_filename: Optional[str] = None
     render_completed: bool = False
+    burned_subtitles: Optional[bool] = None
 
 
 class JobQuotasOverride(BaseModel):
@@ -280,12 +331,19 @@ class JobState(BaseModel):
 
     job_id: str
     profile_id: str
+    project_type: ProjectType = "podcast_repurposing"
+    image_source_mode: ImageSourceMode = "stock_auto"
+    photos_folder_path: Optional[str] = None
+    render_policy: RenderPolicy = "autopilot"
+    content_aspect_mode: Optional[ContentAspectMode] = None
+    subtitles_enabled: Optional[bool] = None
     episode_name: str
     source_audio_path: str
     audio_duration_sec: float = 0.0
     detected_language: str = "es"
     auto_mode: bool = True
     execution_mode: ExecutionMode = "auto"
+    performance_mode: PerformanceMode = "balanced"
     pause_before_render: bool = False
     topics_confirmed: bool = False
 
@@ -298,7 +356,12 @@ class JobState(BaseModel):
     allowed_media_providers: Optional[list[MediaProviderId]] = None
     visual_hook_enabled: Optional[bool] = None
     visual_hook_style: Optional[str] = None
+    user_focus_prompt: Optional[str] = None
+    content_focus_preset: Optional[ContentFocusPreset] = None
+    focus_strictness: Optional[FocusStrictness] = None
     intro_curtain_enabled: Optional[bool] = None
+    intro_curtain_mode: Optional[IntroCurtainMode] = None
+    intro_curtain_presentation: Optional[IntroCurtainPresentation] = None
     outro_curtain_enabled: Optional[bool] = None
     episode_glossary: dict[str, str] = Field(default_factory=dict)
     visual_bible: dict[str, Any] = Field(default_factory=dict)
