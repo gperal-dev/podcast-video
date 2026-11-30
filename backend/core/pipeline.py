@@ -55,6 +55,11 @@ from backend.core.editorial_engine import (
     verify_clip_factual_alignment,
 )
 from backend.core.openrouter_client import CostTracker, OpenRouterClient
+from backend.core.pro_editing import (
+    generate_or_load_living_backdrop,
+    plan_pro_storyboard_enhancements,
+    resolve_pro_editing_style,
+)
 from backend.core.fs_utils import atomic_write_text, read_text_with_retry
 from backend.core.music_library import (
     DEFAULT_BG_MUSIC_TRACK_ID,
@@ -1067,6 +1072,7 @@ class JobManager:
             "license_warnings": clip.license_warnings,
             "license_manifest_filename": lic_txt.name,
             "srt_filename": out_srt.name,
+            "resolved_editing_style": clip.resolved_editing_style or None,
             "standalone_packaging": clip.standalone_packaging,
             "duration_sec": round(rendered_dur, 3),
             "video_filename": out_mp4.name,
@@ -3784,6 +3790,45 @@ class JobManager:
                                     level="warning",
                                     log_cb=log_cb,
                                 )
+
+                        # Resolve pro editing style, thematic living backdrop & dual/callout compositions
+                        try:
+                            style_cfg = resolve_pro_editing_style(profile, job.visual_bible, clip)
+                            clip.resolved_editing_style = str(style_cfg.get("id") or "documentary_cinematic")
+                            if getattr(profile.visual, "enable_living_backgrounds", True):
+                                backdrop_path = generate_or_load_living_backdrop(
+                                    cache_dir=jdir / "living_backdrops",
+                                    aspect_ratio=clip.aspect_ratio,
+                                    visual_bible=job.visual_bible,
+                                    episode_name=job.episode_name,
+                                    profile=profile,
+                                    style_cfg=style_cfg,
+                                    settings=self.settings,
+                                    cost_tracker=cost_tracker,
+                                )
+                                clip.living_backdrop_path = str(backdrop_path)
+                                sync_cost()
+                            pro_stats = plan_pro_storyboard_enhancements(
+                                storyboard=sb,
+                                profile=profile,
+                                visual_bible=job.visual_bible,
+                                style_cfg=style_cfg,
+                                clip=clip,
+                            )
+                            self._append_log(
+                                job,
+                                f"[{clip.id}] Edición pro ({style_cfg.get('label', clip.resolved_editing_style)}): "
+                                f"{pro_stats['framed_backdrop']} enmarcados, {pro_stats['split_dual']} dobles, "
+                                f"{pro_stats['callouts']} fichas de datos.",
+                                log_cb=log_cb,
+                            )
+                        except Exception as pro_exc:
+                            self._append_log(
+                                job,
+                                f"[{clip.id}] Planificación de edición pro omitida por error puntual: {pro_exc}",
+                                level="warning",
+                                log_cb=log_cb,
+                            )
 
                         # Include CC-BY background music attribution if active
                         _, bgm_audit_p4, _ = self._resolve_job_bg_music(job, profile)

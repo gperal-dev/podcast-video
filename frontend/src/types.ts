@@ -235,6 +235,45 @@ export const VISUAL_PACE_OPTIONS: {
   },
 ];
 
+export type ProEditingStyle =
+  | "auto"
+  | "documentary_cinematic"
+  | "modern_editorial"
+  | "dynamic_retention"
+  | "clean_minimal";
+
+export const PRO_EDITING_STYLE_OPTIONS: {
+  id: ProEditingStyle;
+  label: string;
+  desc: string;
+}[] = [
+  {
+    id: "auto",
+    label: "Automático (según tono)",
+    desc: "Elige el estilo óptimo según temática, época y formato del vídeo.",
+  },
+  {
+    id: "documentary_cinematic",
+    label: "Documental Cinematográfico",
+    desc: "Grano sutil de cine, viñeta ligera, fundidos orgánicos y tarjetas doradas.",
+  },
+  {
+    id: "modern_editorial",
+    label: "Editorial Moderno",
+    desc: "Estética divulgativa nítida, mayor uso de fondos vivos y fichas técnicas.",
+  },
+  {
+    id: "dynamic_retention",
+    label: "Retención Dinámica",
+    desc: "Ritmo ágil, transiciones dinámicas y composiciones frecuentes de alto impacto.",
+  },
+  {
+    id: "clean_minimal",
+    label: "Minimalista Limpio",
+    desc: "Sin grano ni sobrecarga gráfica: imagen limpia a pantalla completa.",
+  },
+];
+
 export interface VisualConfig {
   visual_tone: string;
   forbidden_stock_keywords: string[];
@@ -248,6 +287,11 @@ export interface VisualConfig {
   enable_vlm_stock_check: boolean;
   dynamic_narrative_pacing?: boolean;
   enable_screen_verification_audit?: boolean;
+  pro_editing_style?: ProEditingStyle;
+  enable_living_backgrounds?: boolean;
+  enable_dual_compositions?: boolean;
+  enable_end_phrase_callouts?: boolean;
+  enable_cinematic_grain?: boolean;
   folder_missing_fallback?: "reuse_folder" | "contextual_stock";
   enable_smooth_transitions: boolean;
   transition_sec: number;
@@ -685,6 +729,12 @@ export interface StoryboardShot {
   verification_status?: "pending" | "verified" | "warning" | "failed";
   verification_score?: number;
   verification_note?: string;
+  composition_layout?: "fullscreen" | "framed_backdrop" | "split_dual";
+  secondary_media_path?: string | null;
+  primary_label?: string;
+  secondary_label?: string;
+  end_callout_label?: string;
+  end_callout_value?: string;
 }
 
 export interface ReviewPoolItem {
@@ -819,6 +869,8 @@ export interface ClipCandidate {
     shots: StoryboardShot[];
   } | null;
   subtitle_lines: EditableSubtitleLine[];
+  resolved_editing_style?: string;
+  living_backdrop_path?: string | null;
   output_filename?: string | null;
   render_completed: boolean;
   burned_subtitles?: boolean | null;

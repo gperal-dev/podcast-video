@@ -73,29 +73,14 @@ def _decode_image_bytes(image_ref: str) -> bytes:
     return base64.b64decode(image_ref)
 
 
-def generate_preview_image(
-    prompt: str,
-    aspect_ratio: AspectRatio = "9:16",
-    settings: Optional[Settings] = None,
-) -> dict[str, Any]:
-    """Generate one preview PNG in pre-production using OpenRouter multimodal image models.
-
-    This helper is strictly for interactive user pre-production in Profiles or New Production
-    screens and is NEVER called automatically during pipeline rendering.
-    """
-    cfg = settings or get_settings()
-    clean_prompt = (prompt or "").strip()
-    if not clean_prompt:
-        raise ValueError("El prompt de la imagen no puede estar vacío.")
+def _request_openrouter_image(
+    enriched_prompt: str,
+    aspect_ratio: AspectRatio,
+    cfg: Settings,
+) -> tuple[Image.Image, str, float]:
+    """Call OpenRouter multimodal image models and return decoded RGB/RGBA PIL Image, model id, and USD cost."""
     if not cfg.openrouter_api_key.strip():
         raise RuntimeError("Falta OPENROUTER_API_KEY en .env para generar imágenes con IA.")
-
-    hint = _ORIENTATION_HINTS.get(aspect_ratio, _ORIENTATION_HINTS["9:16"])
-    enriched_prompt = (
-        f"{clean_prompt}. Style: authentic cinematic documentary photography or period-accurate editorial illustration, "
-        f"{hint}, natural dramatic lighting, crisp depth of field, rich realistic textures, clean uncluttered framing, "
-        f"strictly no embedded text, no letters, no captions, no watermarks, no borders."
-    )
 
     candidate_models = [
         cfg.openrouter_model_image.strip(),
@@ -159,23 +144,82 @@ def generate_preview_image(
                 raw_bytes = _decode_image_bytes(image_ref)
                 with Image.open(io.BytesIO(raw_bytes)) as img_raw:
                     img = img_raw.convert("RGBA" if "A" in img_raw.mode else "RGB")
-                    width, height = img.size
-                    out_dir = ai_previews_dir(cfg)
-                    fname = f"ai_{uuid.uuid4().hex[:10]}.png"
-                    out_path = out_dir / fname
-                    img.save(out_path, format="PNG")
             except Exception as exc:
                 last_err = f"Imagen inválida devuelta por {model}: {exc}"
                 break
 
-            return {
-                "preview_filename": fname,
-                "preview_url": f"/api/ai/previews/{fname}",
-                "model_used": model,
-                "width": width,
-                "height": height,
-                "aspect_ratio": aspect_ratio,
-                "cost_usd": float(((body.get("usage") or {}).get("cost")) or 0.039),
-            }
+            cost = float(((body.get("usage") or {}).get("cost")) or 0.039)
+            return img, model, cost
 
     raise RuntimeError(f"No se pudo generar la imagen con IA: {last_err}")
+
+
+def generate_preview_image(
+    prompt: str,
+    aspect_ratio: AspectRatio = "9:16",
+    settings: Optional[Settings] = None,
+) -> dict[str, Any]:
+    """Generate one preview PNG in pre-production using OpenRouter multimodal image models.
+
+    This helper is strictly for interactive user pre-production in Profiles or New Production
+    screens and is NEVER called automatically during pipeline rendering.
+    """
+    cfg = settings or get_settings()
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        raise ValueError("El prompt de la imagen no puede estar vacío.")
+
+    hint = _ORIENTATION_HINTS.get(aspect_ratio, _ORIENTATION_HINTS["9:16"])
+    enriched_prompt = (
+        f"{clean_prompt}. Style: authentic cinematic documentary photography or period-accurate editorial illustration, "
+        f"{hint}, natural dramatic lighting, crisp depth of field, rich realistic textures, clean uncluttered framing, "
+        f"strictly no embedded text, no letters, no captions, no watermarks, no borders."
+    )
+    img, model, cost = _request_openrouter_image(enriched_prompt, aspect_ratio, cfg)
+    width, height = img.size
+    out_dir = ai_previews_dir(cfg)
+    fname = f"ai_{uuid.uuid4().hex[:10]}.png"
+    out_path = out_dir / fname
+    img.save(out_path, format="PNG")
+    return {
+        "preview_filename": fname,
+        "preview_url": f"/api/ai/previews/{fname}",
+        "model_used": model,
+        "width": width,
+        "height": height,
+        "aspect_ratio": aspect_ratio,
+        "cost_usd": cost,
+    }
+
+
+def generate_thematic_backdrop_image(
+    prompt: str,
+    aspect_ratio: AspectRatio,
+    output_path: Path,
+    settings: Optional[Settings] = None,
+) -> dict[str, Any]:
+    """Generate an uncluttered atmospheric backdrop PNG via OpenRouter for layered video compositions."""
+    cfg = settings or get_settings()
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        raise ValueError("El prompt del fondo temático no puede estar vacío.")
+
+    hint = _ORIENTATION_HINTS.get(aspect_ratio, _ORIENTATION_HINTS["16:9"])
+    enriched_prompt = (
+        f"Uncluttered atmospheric cinematic background only: {clean_prompt}. "
+        f"Soft depth-of-field backdrop suitable for placing floating editorial photos and typography on top; {hint}; "
+        "subtle organic motion-friendly texture (clouds, light shafts, atmospheric haze, moody environment), "
+        "NO central subject, NO people/faces, NO text, NO letters, NO borders, NO watermarks."
+    )
+    img, model, cost = _request_openrouter_image(enriched_prompt, aspect_ratio, cfg)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    rgb_img = img.convert("RGB")
+    rgb_img.save(output_path, format="PNG")
+    width, height = rgb_img.size
+    return {
+        "path": str(output_path),
+        "model_used": model,
+        "width": width,
+        "height": height,
+        "cost_usd": cost,
+    }

@@ -171,6 +171,12 @@ class StoryboardShot(BaseModel):
     verification_status: Literal["pending", "verified", "warning", "failed"] = "pending"
     verification_score: float = 0.0
     verification_note: str = ""
+    composition_layout: Literal["fullscreen", "framed_backdrop", "split_dual"] = "fullscreen"
+    secondary_media_path: Optional[str] = None
+    primary_label: str = ""
+    secondary_label: str = ""
+    end_callout_label: str = ""
+    end_callout_value: str = ""
 
 
 class StoryboardPlan(BaseModel):
@@ -273,6 +279,8 @@ class ClipCandidate(BaseModel):
     subtitle_lines: list[EditableSubtitleLine] = Field(default_factory=list)
     ass_path: Optional[str] = None
     srt_path: Optional[str] = None
+    resolved_editing_style: str = ""
+    living_backdrop_path: Optional[str] = None
     subtitles_edited: bool = False
 
     # Populated during Phase 5 (Render)

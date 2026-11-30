@@ -2320,6 +2320,33 @@ export function ReviewInboxPage({
                                               : "✕ Desajuste"}
                                         </span>
                                       )}
+                                      {shot.composition_layout === "split_dual" && (
+                                        <span
+                                          className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                          style={{ backgroundColor: "rgba(56,189,248,0.14)", color: "#38bdf8" }}
+                                          title="Composición de 2 imágenes en pantalla dividida"
+                                        >
+                                          🖼️ Doble imagen
+                                        </span>
+                                      )}
+                                      {shot.composition_layout === "framed_backdrop" && (
+                                        <span
+                                          className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                          style={{ backgroundColor: "rgba(168,85,247,0.14)", color: "#c084fc" }}
+                                          title="Imagen enmarcada sobre fondo vivo animado"
+                                        >
+                                          ✨ Fondo vivo
+                                        </span>
+                                      )}
+                                      {shot.end_callout_value && (
+                                        <span
+                                          className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                          style={{ backgroundColor: "rgba(250,204,21,0.14)", color: "#facc15" }}
+                                          title="Ficha de dato verificado al final de la frase"
+                                        >
+                                          📊 {shot.end_callout_label ? `${shot.end_callout_label}: ` : ""}{shot.end_callout_value}
+                                        </span>
+                                      )}
                                     </div>
                                     <span
                                       className="font-mono text-[11px] font-semibold tabular-nums"

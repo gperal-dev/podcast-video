@@ -17,6 +17,7 @@ ImagePriority = Literal["alta", "media", "baja"]
 ImageDisplayMode = Literal["fullscreen_zoom", "pip_overlay", "watermark", "outro_cta"]
 VisualHookStyle = Literal["kinetic_fullscreen", "editorial_card", "bold_minimal"]
 MediaProviderId = Literal["custom_images", "pexels", "pixabay", "wikimedia_commons", "internet_archive"]
+ProEditingStyle = Literal["auto", "documentary_cinematic", "modern_editorial", "dynamic_retention", "clean_minimal"]
 TTSEngineId = Literal["edge_tts", "openrouter_audio", "offline_local"]
 IntroCurtainBgMode = Literal["blurred_clip_video", "solid_gradient", "custom_image"]
 IntroCurtainDisplayMode = Literal["multi_phrase", "single_screen"]
@@ -136,6 +137,11 @@ class VisualConfig(BaseModel):
     enable_vlm_stock_check: bool = True
     dynamic_narrative_pacing: bool = True
     enable_screen_verification_audit: bool = True
+    pro_editing_style: ProEditingStyle = "auto"
+    enable_living_backgrounds: bool = True
+    enable_dual_compositions: bool = True
+    enable_end_phrase_callouts: bool = True
+    enable_cinematic_grain: bool = True
     folder_missing_fallback: Literal["reuse_folder", "contextual_stock"] = "reuse_folder"
     enable_smooth_transitions: bool = True
     transition_sec: float = Field(default=0.25, ge=0.0, le=0.6)

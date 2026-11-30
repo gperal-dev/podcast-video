@@ -5,6 +5,7 @@ import { SubtitlePreview } from "./SubtitlePreview";
 import {
   ALL_MEDIA_PROVIDERS,
   INTRO_HOOK_TEMPLATES,
+  PRO_EDITING_STYLE_OPTIONS,
   VISUAL_PACE_OPTIONS,
   type AIImagePreviewResponse,
   type AspectRatio,
@@ -22,6 +23,7 @@ import {
   type OutroAudioMode,
   type OutroCurtainConfig,
   type PodcasterProfile,
+  type ProEditingStyle,
   type TTSVoiceCatalog,
   type VisualHookStyle,
   type VisualPacePreset,
@@ -2009,6 +2011,125 @@ export function ProjectAdvancedConfig({
                   <strong style={{ color: "var(--ink-primary)" }}>Doble auditoría visual subtítulo↔pantalla</strong>
                   <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
                     Verifica fotogramas reales contra lo hablado y autocorrige desajustes o anacronismos.
+                  </span>
+                </span>
+              </label>
+            </div>
+          </fieldset>
+
+          {/* Pro editing style, OpenRouter living backgrounds, dual compositions & end-phrase callouts */}
+          <fieldset className="studio-card-subtle space-y-2.5 p-4">
+            <legend className="px-1 font-bold" style={{ color: "var(--ink-primary)" }}>
+              Estilo de edición profesional y composiciones
+            </legend>
+            <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+              Por defecto usa el modo <strong>Automático</strong>, que adapta el acabado visual al tono de cada vídeo (documental, editorial o retención dinámica).
+            </p>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {PRO_EDITING_STYLE_OPTIONS.map((opt) => {
+                const curStyle: ProEditingStyle = draft.visual.pro_editing_style || "auto";
+                const active = curStyle === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        visual: { ...draft.visual, pro_editing_style: opt.id },
+                      })
+                    }
+                    className="studio-card flex flex-col items-start gap-0.5 p-2.5 text-left transition"
+                    style={{
+                      borderWidth: active ? "2px" : "1px",
+                      borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                      backgroundColor: active ? "var(--accent-soft)" : "var(--bg-surface)",
+                    }}
+                  >
+                    <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
+                      {opt.label}
+                    </span>
+                    <span className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                      {opt.desc}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-2 grid gap-2 sm:grid-cols-2">
+              <label className="studio-card-subtle flex cursor-pointer items-start gap-2.5 p-2.5">
+                <input
+                  type="checkbox"
+                  checked={draft.visual.enable_living_backgrounds ?? true}
+                  onChange={(e) =>
+                    onChange({
+                      ...draft,
+                      visual: { ...draft.visual, enable_living_backgrounds: e.target.checked },
+                    })
+                  }
+                  className="mt-0.5"
+                />
+                <span className="text-[12px]">
+                  <strong style={{ color: "var(--ink-primary)" }}>Fondos vivos temáticos (OpenRouter)</strong>
+                  <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                    Genera fondos atmosféricos acordes al vídeo y enmarca fotos para evitar recortes.
+                  </span>
+                </span>
+              </label>
+              <label className="studio-card-subtle flex cursor-pointer items-start gap-2.5 p-2.5">
+                <input
+                  type="checkbox"
+                  checked={draft.visual.enable_dual_compositions ?? true}
+                  onChange={(e) =>
+                    onChange({
+                      ...draft,
+                      visual: { ...draft.visual, enable_dual_compositions: e.target.checked },
+                    })
+                  }
+                  className="mt-0.5"
+                />
+                <span className="text-[12px]">
+                  <strong style={{ color: "var(--ink-primary)" }}>Composiciones dobles (2 imágenes / split-screen)</strong>
+                  <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                    Muestra dos imágenes en paralelo al comparar modelos, datos o perspectivas.
+                  </span>
+                </span>
+              </label>
+              <label className="studio-card-subtle flex cursor-pointer items-start gap-2.5 p-2.5">
+                <input
+                  type="checkbox"
+                  checked={draft.visual.enable_end_phrase_callouts ?? true}
+                  onChange={(e) =>
+                    onChange({
+                      ...draft,
+                      visual: { ...draft.visual, enable_end_phrase_callouts: e.target.checked },
+                    })
+                  }
+                  className="mt-0.5"
+                />
+                <span className="text-[12px]">
+                  <strong style={{ color: "var(--ink-primary)" }}>Fichas de datos precisas al final de frase</strong>
+                  <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                    Destaca puntualmente cifras y años literales del audio sin saturar la pantalla.
+                  </span>
+                </span>
+              </label>
+              <label className="studio-card-subtle flex cursor-pointer items-start gap-2.5 p-2.5">
+                <input
+                  type="checkbox"
+                  checked={draft.visual.enable_cinematic_grain ?? true}
+                  onChange={(e) =>
+                    onChange({
+                      ...draft,
+                      visual: { ...draft.visual, enable_cinematic_grain: e.target.checked },
+                    })
+                  }
+                  className="mt-0.5"
+                />
+                <span className="text-[12px]">
+                  <strong style={{ color: "var(--ink-primary)" }}>Acabado cinematográfico sutil (grano y viñeta)</strong>
+                  <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                    Unifica texturas de archivo y stock manteniendo subtítulos 100% nítidos.
                   </span>
                 </span>
               </label>
