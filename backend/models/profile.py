@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 
 AspectRatio = Literal["9:16", "16:9", "1:1"]
 ProjectType = Literal["podcast_repurposing", "content_creation"]
-ImageSourceMode = Literal["stock_auto", "my_folder", "manual"]
+ImageSourceMode = Literal["stock_auto", "my_folder", "mixed", "manual"]
 RenderPolicy = Literal["autopilot", "pause_for_review"]
 ContentAspectMode = Literal["auto_by_duration", "9:16", "16:9", "1:1"]
 ImagePriority = Literal["alta", "media", "baja"]
@@ -94,8 +94,17 @@ class AudioEditConfig(BaseModel):
     crossfade_ms: int = Field(default=20, ge=5, le=60)
     target_lufs: float = Field(default=-14.0, ge=-24.0, le=-8.0)
     level_multi_speaker_voices: bool = True
+    bg_music_enabled: bool = False
+    bg_music_track_id: Optional[str] = "doc_deep_haze"
     bg_music_filename: Optional[str] = None
-    bg_music_volume_db: float = Field(default=-26.0, ge=-50.0, le=-6.0)
+    bg_music_volume_db: float = Field(default=-24.0, ge=-50.0, le=-6.0)
+    bg_music_auto_ducking: bool = True
+
+    @model_validator(mode="after")
+    def _sync_bg_music_enabled(self) -> "AudioEditConfig":
+        if self.bg_music_filename and "bg_music_enabled" not in self.model_fields_set:
+            self.bg_music_enabled = True
+        return self
 
 
 class CustomImage(BaseModel):

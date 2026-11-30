@@ -99,6 +99,10 @@ class FromFolderRequest(BaseModel):
     render_policy: Optional[RenderPolicy] = None
     content_aspect_mode: Optional[ContentAspectMode] = None
     subtitles_enabled: Optional[bool] = None
+    bg_music_enabled: Optional[bool] = None
+    bg_music_mode: Optional[Literal["default", "preset", "custom", "none"]] = None
+    bg_music_track_id: Optional[str] = None
+    bg_music_volume_db: Optional[float] = None
     user_focus_prompt: str = ""
     content_focus_preset: Optional[str] = None
     focus_strictness: Optional[str] = None
@@ -233,8 +237,13 @@ async def create_and_start_job(
     render_policy: Optional[RenderPolicy] = Form(None),
     content_aspect_mode: Optional[ContentAspectMode] = Form(None),
     subtitles_enabled: Optional[bool] = Form(None),
+    bg_music_enabled: Optional[bool] = Form(None),
+    bg_music_mode: Optional[str] = Form(None),
+    bg_music_track_id: Optional[str] = Form(None),
+    bg_music_volume_db: Optional[float] = Form(None),
     save_analytics_report: bool = Form(False),
     audio_file: UploadFile = File(...),
+    bg_music_file: Optional[UploadFile] = File(default=None),
     episode_images_meta: str = Form("[]"),
     episode_image_files: list[UploadFile] = File(default=[]),
     episode_ai_images: str = Form("[]"),
@@ -294,6 +303,10 @@ async def create_and_start_job(
         render_policy=render_policy,
         content_aspect_mode=content_aspect_mode,
         subtitles_enabled=subtitles_enabled,
+        bg_music_enabled=bg_music_enabled,
+        bg_music_mode=bg_music_mode,
+        bg_music_track_id=bg_music_track_id,
+        bg_music_volume_db=bg_music_volume_db,
     )
 
     jdir = jm.job_dir(temp_job.job_id)
@@ -304,6 +317,23 @@ async def create_and_start_job(
     with saved_audio.open("wb") as out_f:
         while chunk := await audio_file.read(1024 * 1024):
             out_f.write(chunk)
+
+    if bg_music_file is not None and (bg_music_file.filename or "").strip():
+        bgm_orig = Path(bg_music_file.filename or "bgm.mp3")
+        if bgm_orig.suffix.lower() not in {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}:
+            raise HTTPException(
+                status_code=400,
+                detail="Formato de música de fondo no soportado. Usa MP3, WAV, M4A, OGG, FLAC o AAC.",
+            )
+        bgm_dir = jdir / "bg_music"
+        bgm_dir.mkdir(parents=True, exist_ok=True)
+        saved_bgm = bgm_dir / f"bgm_{slugify(bgm_orig.stem)}{bgm_orig.suffix.lower()}"
+        with saved_bgm.open("wb") as out_b:
+            while chunk := await bg_music_file.read(1024 * 1024):
+                out_b.write(chunk)
+        temp_job.bg_music_enabled = True
+        temp_job.bg_music_mode = "custom"
+        temp_job.bg_music_custom_path = str(saved_bgm.resolve())
 
     # Save optional episode-specific images
     try:
@@ -404,8 +434,13 @@ async def create_batch_jobs(
     render_policy: Optional[RenderPolicy] = Form(None),
     content_aspect_mode: Optional[ContentAspectMode] = Form(None),
     subtitles_enabled: Optional[bool] = Form(None),
+    bg_music_enabled: Optional[bool] = Form(None),
+    bg_music_mode: Optional[str] = Form(None),
+    bg_music_track_id: Optional[str] = Form(None),
+    bg_music_volume_db: Optional[float] = Form(None),
     save_analytics_report: bool = Form(False),
     audio_files: list[UploadFile] = File(...),
+    bg_music_file: Optional[UploadFile] = File(default=None),
     episode_images_meta: str = Form("[]"),
     episode_image_files: list[UploadFile] = File(default=[]),
     episode_ai_images: str = Form("[]"),
@@ -458,6 +493,19 @@ async def create_batch_jobs(
         m = meta_list[idx] if idx < len(meta_list) and isinstance(meta_list[idx], dict) else {}
         shared_upload_bytes.append((up_img.filename or f"ep_{idx}{ext}", ext, raw_bytes, m))
 
+    shared_bgm_bytes: Optional[tuple[str, bytes]] = None
+    if bg_music_file is not None and (bg_music_file.filename or "").strip():
+        bgm_orig = Path(bg_music_file.filename or "bgm.mp3")
+        if bgm_orig.suffix.lower() not in {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}:
+            raise HTTPException(
+                status_code=400,
+                detail="Formato de música de fondo no soportado. Usa MP3, WAV, M4A, OGG, FLAC o AAC.",
+            )
+        shared_bgm_bytes = (
+            f"bgm_{slugify(bgm_orig.stem)}{bgm_orig.suffix.lower()}",
+            await bg_music_file.read(),
+        )
+
     pdir = ai_previews_dir(jm.settings).resolve()
 
     created_jobs: list[dict[str, Any]] = []
@@ -501,6 +549,10 @@ async def create_batch_jobs(
             render_policy=render_policy,
             content_aspect_mode=content_aspect_mode,
             subtitles_enabled=subtitles_enabled,
+            bg_music_enabled=bg_music_enabled,
+            bg_music_mode=bg_music_mode,
+            bg_music_track_id=bg_music_track_id,
+            bg_music_volume_db=bg_music_volume_db,
         )
         jdir = jm.job_dir(temp_job.job_id)
         audio_dir = jdir / "source_audio"
@@ -509,6 +561,16 @@ async def create_batch_jobs(
         with saved_audio.open("wb") as out_f:
             while chunk := await audio_file.read(1024 * 1024):
                 out_f.write(chunk)
+
+        if shared_bgm_bytes is not None:
+            bgm_name, bgm_data = shared_bgm_bytes
+            bgm_dir = jdir / "bg_music"
+            bgm_dir.mkdir(parents=True, exist_ok=True)
+            saved_bgm = bgm_dir / bgm_name
+            saved_bgm.write_bytes(bgm_data)
+            temp_job.bg_music_enabled = True
+            temp_job.bg_music_mode = "custom"
+            temp_job.bg_music_custom_path = str(saved_bgm.resolve())
 
         ep_dir = jm.episode_images_dir(temp_job.job_id)
         ep_images: list[CustomImage] = []
@@ -791,6 +853,10 @@ def create_jobs_from_folder(request: Request, body: FromFolderRequest) -> dict[s
             render_policy=body.render_policy,
             content_aspect_mode=body.content_aspect_mode,
             subtitles_enabled=body.subtitles_enabled,
+            bg_music_enabled=body.bg_music_enabled,
+            bg_music_mode=body.bg_music_mode,
+            bg_music_track_id=body.bg_music_track_id,
+            bg_music_volume_db=body.bg_music_volume_db,
         )
         jm.start_job_async(job.job_id)
         created_jobs.append(jm.load_job(job.job_id).model_dump(mode="json"))

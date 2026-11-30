@@ -799,6 +799,7 @@ def render_clean_audio(
     bg_music_path: Optional[Path] = None,
     preview_mp3_path: Optional[Path] = None,
     settings: Optional[Settings] = None,
+    bg_music_volume_override_db: Optional[float] = None,
 ) -> Path:
     """Render clean EDL audio with micro-crossfades, -14 LUFS normalization, and optional bg music."""
     cfg = settings or get_settings()
@@ -862,14 +863,34 @@ def render_clean_audio(
 
     if bg_music_path and bg_music_path.exists():
         inputs.extend(["-stream_loop", "-1", "-i", str(bg_music_path)])
-        vol_db = float(audio_config.bg_music_volume_db)
+        vol_db = float(
+            bg_music_volume_override_db
+            if bg_music_volume_override_db is not None
+            else audio_config.bg_music_volume_db
+        )
+        fade_in_bgm = "afade=t=in:st=0:d=1.2," if actual_audio_dur > 1.5 else ""
+        fade_out_bgm = (
+            f"afade=t=out:st={max(0.0, actual_audio_dur - 1.8):.3f}:d=1.8,"
+            if actual_audio_dur > 2.5
+            else ""
+        )
         filter_lines.append(
             f"[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"volume={vol_db:.1f}dB[bgm]"
+            f"atrim=0:{max(0.2, actual_audio_dur):.3f},asetpts=PTS-STARTPTS,"
+            f"volume={vol_db:.1f}dB,{fade_in_bgm}{fade_out_bgm}anull[bgm_pre]"
         )
-        filter_lines.append(
-            "[voice_norm][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
-        )
+        if getattr(audio_config, "bg_music_auto_ducking", True):
+            filter_lines.append("[voice_norm]asplit=2[v_main][v_sc]")
+            filter_lines.append(
+                "[bgm_pre][v_sc]sidechaincompress=threshold=0.02:ratio=5:attack=40:release=450:makeup=1[bgm_duck]"
+            )
+            filter_lines.append(
+                "[v_main][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+            )
+        else:
+            filter_lines.append(
+                "[voice_norm][bgm_pre]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+            )
         final_label = "aout"
 
     filter_script_text = ";\n".join(filter_lines)

@@ -2355,10 +2355,12 @@ export function ReviewInboxPage({
                                       {isVideoShot(shot) ? (
                                         <video
                                           src={previewSrc}
+                                          controls
                                           muted
                                           loop
                                           playsInline
                                           autoPlay
+                                          onClick={(e) => e.stopPropagation()}
                                           className="h-full w-full object-cover"
                                         />
                                       ) : (
@@ -2374,8 +2376,15 @@ export function ReviewInboxPage({
                                           className="h-full w-full cursor-zoom-in object-cover"
                                         />
                                       )}
-                                      <span className="absolute right-1.5 bottom-1.5 rounded bg-black/75 px-2 py-0.5 text-[10px] font-semibold text-white">
-                                        Clic: editar · Arrastra para cambiar
+                                      {isVideoShot(shot) && (
+                                        <span className="pointer-events-none absolute top-1.5 left-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-amber-300">
+                                          VÍDEO
+                                        </span>
+                                      )}
+                                      <span className="pointer-events-none absolute right-1.5 bottom-1.5 rounded bg-black/75 px-2 py-0.5 text-[10px] font-semibold text-white">
+                                        {isVideoShot(shot)
+                                          ? "Vídeo de stock · Arrastra para reemplazar"
+                                          : "Clic: editar · Arrastra para cambiar"}
                                       </span>
                                     </>
                                   ) : (
@@ -2636,12 +2645,18 @@ export function ReviewInboxPage({
                           >
                             {thumbSrc ? (
                               isVideoShot(sh) ? (
-                                <video
-                                  src={thumbSrc}
-                                  muted
-                                  playsInline
-                                  className="h-full w-full object-cover"
-                                />
+                                <>
+                                  <video
+                                    src={thumbSrc}
+                                    muted
+                                    playsInline
+                                    preload="metadata"
+                                    className="h-full w-full object-cover"
+                                  />
+                                  <span className="pointer-events-none absolute top-1 left-1 rounded bg-black/75 px-1 py-0.5 text-[9px] font-bold text-amber-300">
+                                    VÍDEO
+                                  </span>
+                                </>
                               ) : (
                                 <img
                                   src={thumbSrc}

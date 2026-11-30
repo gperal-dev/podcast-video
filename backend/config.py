@@ -121,6 +121,7 @@ class Settings(BaseModel):
 
     profiles_dir: Path = BASE_DIR / "profiles"
     fonts_dir: Path = BASE_DIR / "profiles" / "_fonts"
+    music_dir: Path = BASE_DIR / "profiles" / "_music"
     input_dir: Path = BASE_DIR / "input"
     processing_dir: Path = BASE_DIR / "processing"
     cache_stock_dir: Path = BASE_DIR / "cache" / "stock"
@@ -158,6 +159,7 @@ class Settings(BaseModel):
         for path in [
             self.profiles_dir,
             self.fonts_dir,
+            self.music_dir,
             self.input_dir,
             self.processing_dir,
             self.cache_stock_dir,

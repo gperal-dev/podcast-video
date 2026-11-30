@@ -1,6 +1,6 @@
 export type AspectRatio = "9:16" | "16:9" | "1:1";
 export type ProjectType = "podcast_repurposing" | "content_creation";
-export type ImageSourceMode = "stock_auto" | "my_folder" | "manual";
+export type ImageSourceMode = "stock_auto" | "my_folder" | "mixed" | "manual";
 export type RenderPolicy = "autopilot" | "pause_for_review";
 export type ContentAspectMode = "auto_by_duration" | "9:16" | "16:9" | "1:1";
 export type ShotReviewStatus = "green" | "yellow" | "red";
@@ -157,8 +157,24 @@ export interface AudioEditConfig {
   crossfade_ms: number;
   target_lufs: number;
   level_multi_speaker_voices: boolean;
+  bg_music_enabled?: boolean;
+  bg_music_track_id?: string | null;
   bg_music_filename: string | null;
   bg_music_volume_db: number;
+  bg_music_auto_ducking?: boolean;
+}
+
+export interface MusicTrackItem {
+  id: string;
+  filename: string;
+  title: string;
+  mood: string;
+  description: string;
+  scope: "bundled" | "profile";
+  available: boolean;
+  preview_url: string;
+  license?: string;
+  attribution?: string;
 }
 
 export interface CustomImage {
@@ -859,6 +875,9 @@ export interface JobState {
   render_policy?: RenderPolicy;
   content_aspect_mode?: ContentAspectMode | null;
   subtitles_enabled?: boolean | null;
+  bg_music_enabled?: boolean | null;
+  bg_music_mode?: "default" | "preset" | "custom" | "none";
+  bg_music_track_id?: string | null;
   episode_name: string;
   audio_duration_sec: number;
   detected_language: string;
@@ -938,6 +957,8 @@ export interface GalleryItem {
   video_url: string;
   thumbnail_url: string | null;
   license_manifest_url?: string | null;
+  srt_url?: string | null;
+  srt_filename?: string | null;
   summary: string;
   metadata: ClipMetadata;
   narrative_archetype?: string;

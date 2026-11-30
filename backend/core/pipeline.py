@@ -56,11 +56,19 @@ from backend.core.editorial_engine import (
 )
 from backend.core.openrouter_client import CostTracker, OpenRouterClient
 from backend.core.fs_utils import atomic_write_text, read_text_with_retry
+from backend.core.music_library import (
+    DEFAULT_BG_MUSIC_TRACK_ID,
+    build_music_license_audit,
+    ensure_track_downloaded,
+)
 from backend.core.profile_store import ProfileStore
 from backend.core.stock_fetcher import StockFetcher, write_clip_license_manifest
 from backend.core.subtitle_engine import (
     generate_ass_from_edited_lines,
     generate_ass_from_words,
+    generate_srt_from_edited_lines,
+    generate_srt_from_words,
+    proofread_words_with_context,
 )
 from backend.core.transcriber import (
     apply_glossary_to_words,
@@ -527,6 +535,11 @@ class JobManager:
         render_policy: Optional[RenderPolicy] = None,
         content_aspect_mode: Optional[ContentAspectMode] = None,
         subtitles_enabled: Optional[bool] = None,
+        bg_music_enabled: Optional[bool] = None,
+        bg_music_mode: Optional[str] = None,
+        bg_music_track_id: Optional[str] = None,
+        bg_music_custom_path: Optional[str] = None,
+        bg_music_volume_db: Optional[float] = None,
     ) -> JobState:
         profile = self.store.get_profile(profile_id)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -537,7 +550,9 @@ class JobManager:
             project_type if project_type in ("podcast_repurposing", "content_creation") else profile.project_type
         )
         eff_image_source: ImageSourceMode = (
-            image_source_mode if image_source_mode in ("stock_auto", "my_folder", "manual") else profile.image_source_mode
+            image_source_mode
+            if image_source_mode in ("stock_auto", "my_folder", "mixed", "manual")
+            else profile.image_source_mode
         )
         eff_photos_folder = (
             photos_folder_path.strip() if isinstance(photos_folder_path, str) and photos_folder_path.strip() else profile.photos_folder_path
@@ -590,6 +605,7 @@ class JobManager:
             eff_ic_enabled = True
         eff_oc_enabled = False if eff_project_type == "content_creation" else outro_curtain_enabled
 
+        clean_bgm_mode = bg_music_mode if bg_music_mode in ("default", "preset", "custom", "none") else "default"
         job = JobState(
             job_id=job_id,
             profile_id=profile.id,
@@ -599,6 +615,11 @@ class JobManager:
             render_policy=eff_render_policy,
             content_aspect_mode=eff_aspect_mode,
             subtitles_enabled=subtitles_enabled,
+            bg_music_enabled=bg_music_enabled,
+            bg_music_mode=clean_bgm_mode,  # type: ignore[arg-type]
+            bg_music_track_id=(bg_music_track_id or "").strip() or None,
+            bg_music_custom_path=(bg_music_custom_path or "").strip() or None,
+            bg_music_volume_db=bg_music_volume_db,
             episode_name=ep_title,
             source_audio_path=str(source_audio_path.resolve()),
             auto_mode=eff_auto_mode,
@@ -911,6 +932,149 @@ class JobManager:
             "budget_exceeded": spend_eur >= limit_eur,
         }
 
+    def _resolve_job_bg_music(
+        self,
+        job: JobState,
+        profile: PodcasterProfile,
+    ) -> tuple[Optional[Path], Optional[dict[str, Any]], Optional[float]]:
+        """Resolve effective background music path, optional license audit, and volume override."""
+        eff_enabled = (
+            job.bg_music_enabled
+            if job.bg_music_enabled is not None
+            else bool(getattr(profile.audio, "bg_music_enabled", False) or profile.audio.bg_music_filename)
+        )
+        vol_override = job.bg_music_volume_db
+        if not eff_enabled or job.bg_music_mode == "none":
+            return None, None, vol_override
+
+        if job.bg_music_mode == "custom" and job.bg_music_custom_path:
+            p_custom = Path(job.bg_music_custom_path)
+            if p_custom.exists() and p_custom.is_file():
+                return p_custom, None, vol_override
+
+        if job.bg_music_mode == "preset" and job.bg_music_track_id:
+            p_preset = ensure_track_downloaded(job.bg_music_track_id, self.settings.music_dir)
+            if p_preset and p_preset.exists():
+                return p_preset, build_music_license_audit(job.bg_music_track_id), vol_override
+
+        if profile.audio.bg_music_filename:
+            cand_bgm = self.store.audio_dir(profile.id) / profile.audio.bg_music_filename
+            if cand_bgm.exists() and cand_bgm.is_file():
+                return cand_bgm, None, vol_override
+
+        track_id = job.bg_music_track_id or getattr(profile.audio, "bg_music_track_id", None) or DEFAULT_BG_MUSIC_TRACK_ID
+        p_bundled = ensure_track_downloaded(track_id, self.settings.music_dir)
+        if p_bundled and p_bundled.exists():
+            return p_bundled, build_music_license_audit(track_id), vol_override
+        return None, None, vol_override
+
+    @staticmethod
+    def _export_clip_srt(clip: ClipCandidate, job: JobState, out_mp4: Path) -> Path:
+        """Always export a synchronized YouTube-comfortable .srt file alongside out_mp4."""
+        out_srt = out_mp4.with_suffix(".srt")
+        pre_dur = 0.0
+        pre_text = ""
+        if (
+            (job.project_type == "content_creation" or clip.clip_type == "full_content")
+            and clip.content_hook
+            and clip.content_hook.enabled
+        ):
+            pre_dur = float(clip.content_hook.audio_duration_sec or 0.0)
+            pre_text = str(clip.content_hook.text or clip.content_hook.suggested_text or "").strip()
+        elif clip.intro_curtain_enabled and clip.intro_curtain_presentation != "visual_banner_no_voice":
+            pre_dur = float(clip.intro_curtain_duration_sec or 0.0)
+            pre_text = str(clip.intro_curtain_text or "").strip()
+
+        if clip.subtitles_edited and clip.subtitle_lines:
+            generate_srt_from_edited_lines(
+                edited_lines=clip.subtitle_lines,
+                output_srt_path=out_srt,
+                time_offset_sec=pre_dur,
+                pre_block_text=pre_text,
+                pre_block_duration_sec=pre_dur,
+            )
+        elif clip.mapped_words:
+            generate_srt_from_words(
+                words=clip.mapped_words,
+                output_srt_path=out_srt,
+                time_offset_sec=pre_dur,
+                pre_block_text=pre_text,
+                pre_block_duration_sec=pre_dur,
+            )
+        elif clip.subtitle_lines:
+            generate_srt_from_edited_lines(
+                edited_lines=clip.subtitle_lines,
+                output_srt_path=out_srt,
+                time_offset_sec=pre_dur,
+                pre_block_text=pre_text,
+                pre_block_duration_sec=pre_dur,
+            )
+        else:
+            atomic_write_text(out_srt, "", encoding="utf-8")
+
+        clip.srt_path = str(out_srt)
+        return out_srt
+
+    def _build_render_sidecar(
+        self,
+        job: JobState,
+        clip: ClipCandidate,
+        profile: PodcasterProfile,
+        out_mp4: Path,
+        thumb_jpg: Path,
+        lic_txt: Path,
+        out_srt: Path,
+        eff_subs: bool,
+        rendered_dur: float,
+    ) -> dict[str, Any]:
+        pre_dur = 0.0
+        if (job.project_type == "content_creation" or clip.clip_type == "full_content") and clip.content_hook and clip.content_hook.enabled:
+            pre_dur = float(clip.content_hook.audio_duration_sec or 0.0)
+        elif clip.intro_curtain_enabled and clip.intro_curtain_presentation != "visual_banner_no_voice":
+            pre_dur = float(clip.intro_curtain_duration_sec or 0.0)
+        return {
+            "job_id": job.job_id,
+            "clip_id": clip.id,
+            "profile_id": job.profile_id,
+            "project_type": job.project_type,
+            "episode_name": job.episode_name,
+            "clip_type": clip.clip_type,
+            "aspect_ratio": clip.aspect_ratio,
+            "score": clip.score,
+            "burned_subtitles": bool(eff_subs),
+            "pre_block_duration_sec": round(pre_dur, 3),
+            "narrative_archetype": clip.narrative_archetype,
+            "speakers_detected": clip.speakers_detected,
+            "speaker_color_map": clip.speaker_color_map,
+            "visual_hook_enabled": clip.visual_hook_enabled,
+            "visual_hook_end_sec": clip.visual_hook_end_sec,
+            "visual_hook_spoken_text": clip.visual_hook_spoken_text,
+            "intro_curtain_enabled": bool(clip.intro_curtain_enabled),
+            "intro_curtain_presentation": clip.intro_curtain_presentation,
+            "intro_curtain_text": clip.intro_curtain_text,
+            "intro_curtain_banner_text": clip.intro_curtain_banner_text,
+            "intro_curtain_phrases": clip.intro_curtain_phrases,
+            "intro_curtain_duration_sec": clip.intro_curtain_duration_sec,
+            "truncated_ending": bool(clip.truncated_ending),
+            "diarization_confidence": clip.diarization_confidence,
+            "content_focus_preset": job.content_focus_preset or profile.content_focus_preset,
+            "user_focus_prompt": job.user_focus_prompt or profile.user_focus_prompt,
+            "outro_curtain_enabled": bool(clip.outro_curtain_enabled),
+            "outro_curtain_duration_sec": clip.outro_curtain_duration_sec,
+            "outro_curtain_audio_mode": profile.outro_curtain.audio_mode if clip.outro_curtain_enabled else None,
+            "visual_credits_audit": clip.visual_credits_audit,
+            "license_warnings": clip.license_warnings,
+            "license_manifest_filename": lic_txt.name,
+            "srt_filename": out_srt.name,
+            "standalone_packaging": clip.standalone_packaging,
+            "duration_sec": round(rendered_dur, 3),
+            "video_filename": out_mp4.name,
+            "thumbnail_filename": thumb_jpg.name,
+            "summary": clip.summary,
+            "metadata": clip.metadata.model_dump(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
     def update_review_edits(self, job_id: str, clips_payload: list[dict[str, Any]]) -> JobState:
         """Apply user changes made in Review mode (enable/disable, shot swaps, subtitle edits)."""
         job = self.load_job(job_id)
@@ -1120,6 +1284,7 @@ class JobManager:
             if "subtitle_lines" in upd and isinstance(upd["subtitle_lines"], list):
                 new_lines = [EditableSubtitleLine.model_validate(item) for item in upd["subtitle_lines"]]
                 clip.subtitle_lines = new_lines
+                clip.subtitles_edited = True
                 if clip.ass_path:
                     generate_ass_from_edited_lines(
                         new_lines,
@@ -1317,6 +1482,7 @@ class JobManager:
                 clip.thumbnail_path = str(thumb_jpg)
                 clip.render_completed = True
                 clip.burned_subtitles = bool(eff_subs)
+                out_srt = self._export_clip_srt(clip, job, out_mp4)
                 job.cost = cost_tracker.snapshot()
 
                 _, out_lic_warns = write_clip_license_manifest(
@@ -1335,53 +1501,17 @@ class JobManager:
                 rendered_dur = get_audio_duration(out_mp4, self.settings) if out_mp4.exists() else (
                     clip.edl.edited_duration if clip.edl else 0.0
                 )
-                pre_dur = 0.0
-                if (job.project_type == "content_creation" or clip.clip_type == "full_content") and clip.content_hook and clip.content_hook.enabled:
-                    pre_dur = float(clip.content_hook.audio_duration_sec or 0.0)
-                elif clip.intro_curtain_enabled and clip.intro_curtain_presentation != "visual_banner_no_voice":
-                    pre_dur = float(clip.intro_curtain_duration_sec or 0.0)
-
-                sidecar = {
-                    "job_id": job.job_id,
-                    "clip_id": clip.id,
-                    "profile_id": job.profile_id,
-                    "project_type": job.project_type,
-                    "episode_name": job.episode_name,
-                    "clip_type": clip.clip_type,
-                    "aspect_ratio": clip.aspect_ratio,
-                    "score": clip.score,
-                    "burned_subtitles": bool(eff_subs),
-                    "pre_block_duration_sec": round(pre_dur, 3),
-                    "narrative_archetype": clip.narrative_archetype,
-                    "speakers_detected": clip.speakers_detected,
-                    "speaker_color_map": clip.speaker_color_map,
-                    "visual_hook_enabled": clip.visual_hook_enabled,
-                    "visual_hook_end_sec": clip.visual_hook_end_sec,
-                    "visual_hook_spoken_text": clip.visual_hook_spoken_text,
-                    "intro_curtain_enabled": bool(clip.intro_curtain_enabled),
-                    "intro_curtain_presentation": clip.intro_curtain_presentation,
-                    "intro_curtain_text": clip.intro_curtain_text,
-                    "intro_curtain_banner_text": clip.intro_curtain_banner_text,
-                    "intro_curtain_phrases": clip.intro_curtain_phrases,
-                    "intro_curtain_duration_sec": clip.intro_curtain_duration_sec,
-                    "truncated_ending": bool(clip.truncated_ending),
-                    "diarization_confidence": clip.diarization_confidence,
-                    "content_focus_preset": job.content_focus_preset or profile.content_focus_preset,
-                    "user_focus_prompt": job.user_focus_prompt or profile.user_focus_prompt,
-                    "outro_curtain_enabled": bool(clip.outro_curtain_enabled),
-                    "outro_curtain_duration_sec": clip.outro_curtain_duration_sec,
-                    "outro_curtain_audio_mode": profile.outro_curtain.audio_mode if clip.outro_curtain_enabled else None,
-                    "visual_credits_audit": clip.visual_credits_audit,
-                    "license_warnings": clip.license_warnings,
-                    "license_manifest_filename": lic_txt.name,
-                    "standalone_packaging": clip.standalone_packaging,
-                    "duration_sec": round(rendered_dur, 3),
-                    "video_filename": out_mp4.name,
-                    "thumbnail_filename": thumb_jpg.name,
-                    "summary": clip.summary,
-                    "metadata": clip.metadata.model_dump(),
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                }
+                sidecar = self._build_render_sidecar(
+                    job=job,
+                    clip=clip,
+                    profile=profile,
+                    out_mp4=out_mp4,
+                    thumb_jpg=thumb_jpg,
+                    lic_txt=lic_txt,
+                    out_srt=out_srt,
+                    eff_subs=bool(eff_subs),
+                    rendered_dur=rendered_dur,
+                )
                 meta_json.write_text(json.dumps(sidecar, indent=2, ensure_ascii=False), encoding="utf-8")
 
                 # Reload latest job edits from disk in case user edited other clips while rendering
@@ -1390,6 +1520,7 @@ class JobManager:
                     if fc.id == clip.id:
                         fc.rendered_video_path = clip.rendered_video_path
                         fc.thumbnail_path = clip.thumbnail_path
+                        fc.srt_path = clip.srt_path
                         fc.render_completed = True
                         fc.burned_subtitles = clip.burned_subtitles
                         fc.output_filename = clip.output_filename
@@ -2314,11 +2445,15 @@ class JobManager:
                 self._set_phase(job, "audio_edit", "running", 2.0, "Preparando transcripción de precisión...")
                 self._save_job(job)
 
-                bg_music_path: Optional[Path] = None
-                if profile.audio.bg_music_filename:
-                    cand_bgm = self.store.audio_dir(profile.id) / profile.audio.bg_music_filename
-                    if cand_bgm.exists():
-                        bg_music_path = cand_bgm
+                bg_music_path, bgm_audit, bgm_vol_override = self._resolve_job_bg_music(job, profile)
+                if bg_music_path:
+                    self._append_log(
+                        job,
+                        f"Música de fondo activa: {bg_music_path.name} "
+                        f"({bgm_vol_override if bgm_vol_override is not None else profile.audio.bg_music_volume_db:.1f} dB, "
+                        f"auto-ducking={'sí' if getattr(profile.audio, 'bg_music_auto_ducking', True) else 'no'}).",
+                        log_cb=log_cb,
+                    )
 
                 cached_outro_path: Optional[Path] = None
                 cached_outro_dur = float(profile.outro_curtain.duration_sec)
@@ -2615,11 +2750,16 @@ class JobManager:
                             log_cb=log_cb,
                         )
 
+                    eff_bgm_audio_cfg = (
+                        profile.audio.model_copy(update={"bg_music_volume_db": bgm_vol_override})
+                        if bgm_vol_override is not None
+                        else profile.audio
+                    )
                     render_clean_audio(
                         source_audio=src_audio,
                         edl_plan=edl,
                         output_wav=clean_wav,
-                        audio_config=profile.audio,
+                        audio_config=eff_bgm_audio_cfg,
                         bg_music_path=bg_music_path,
                         preview_mp3_path=preview_mp3,
                         settings=self.settings,
@@ -2832,13 +2972,18 @@ class JobManager:
                                 non_speech_intervals=non_speech_intervals,
                                 music_intervals=music_intervals,
                             )
+                            eff_tight_bgm_cfg = (
+                                tight_audio.model_copy(update={"bg_music_volume_db": bgm_vol_override})
+                                if bgm_vol_override is not None
+                                else tight_audio
+                            )
                             if (curtain_total_s + float(edl_tight.edited_duration)) <= tolerance_cap_s:
                                 edl, mapper, mapped_words = edl_tight, mapper_tight, words_tight
                                 render_clean_audio(
                                     source_audio=src_audio,
                                     edl_plan=edl,
                                     output_wav=clean_wav,
-                                    audio_config=tight_audio,
+                                    audio_config=eff_tight_bgm_cfg,
                                     bg_music_path=bg_music_path,
                                     preview_mp3_path=preview_mp3,
                                     settings=self.settings,
@@ -2913,11 +3058,16 @@ class JobManager:
                                             non_speech_intervals=non_speech_intervals,
                                             music_intervals=music_intervals,
                                         )
+                                        eff_bgm_audio_cfg_trim = (
+                                            profile.audio.model_copy(update={"bg_music_volume_db": bgm_vol_override})
+                                            if bgm_vol_override is not None
+                                            else profile.audio
+                                        )
                                         render_clean_audio(
                                             source_audio=src_audio,
                                             edl_plan=edl,
                                             output_wav=clean_wav,
-                                            audio_config=profile.audio,
+                                            audio_config=eff_bgm_audio_cfg_trim,
                                             bg_music_path=bg_music_path,
                                             preview_mp3_path=preview_mp3,
                                             settings=self.settings,
@@ -3266,7 +3416,7 @@ class JobManager:
             self._check_cancel(cancel_ev)
             eff_img_source: ImageSourceMode = (
                 job.image_source_mode
-                if job.image_source_mode in ("stock_auto", "my_folder", "manual")
+                if job.image_source_mode in ("stock_auto", "my_folder", "mixed", "manual")
                 else profile.image_source_mode
             )
             eff_photos_folder = job.photos_folder_path or profile.photos_folder_path
@@ -3309,7 +3459,7 @@ class JobManager:
                 pregen_storyboards: dict[str, Any] = {}
                 if pending_sb_clips:
                     sb_workers = min(max(1, int(budget["llm_workers"])), len(pending_sb_clips))
-                    if eff_img_source == "my_folder":
+                    if eff_img_source in ("my_folder", "mixed"):
                         sb_workers = 1
                     ep_brief_p4 = resolve_editorial_brief(
                         profile,
@@ -3327,7 +3477,7 @@ class JobManager:
                                 get_llm(),
                                 visual_bible=job.visual_bible,
                             )
-                        elif eff_img_source == "my_folder":
+                        elif eff_img_source in ("my_folder", "mixed"):
                             with photo_counts_lock:
                                 sb_res = build_my_folder_storyboard(
                                     c_obj,
@@ -3342,6 +3492,7 @@ class JobManager:
                                     episode_use_counts=episode_photo_use_counts,
                                     episode_glossary=job.episode_glossary,
                                     processing_dir=self.settings.processing_dir,
+                                    mixed_mode=(eff_img_source == "mixed"),
                                 )
                         else:
                             sb_res = generate_storyboard(
@@ -3395,7 +3546,7 @@ class JobManager:
                         if sb is None:
                             if eff_img_source == "manual":
                                 sb = build_manual_storyboard(clip, profile, get_llm(), visual_bible=job.visual_bible)
-                            elif eff_img_source == "my_folder":
+                            elif eff_img_source in ("my_folder", "mixed"):
                                 sb = build_my_folder_storyboard(
                                     clip,
                                     profile,
@@ -3409,6 +3560,7 @@ class JobManager:
                                     episode_use_counts=episode_photo_use_counts,
                                     episode_glossary=job.episode_glossary,
                                     processing_dir=self.settings.processing_dir,
+                                    mixed_mode=(eff_img_source == "mixed"),
                                 )
                             else:
                                 ep_brief_p4_seq = resolve_editorial_brief(
@@ -3463,7 +3615,7 @@ class JobManager:
                                         "verified_at": datetime.now(timezone.utc).isoformat(),
                                     }
                                 )
-                            elif eff_img_source in ("stock_auto", "my_folder") and sh.source_type in ("stock_video", "stock_photo", "archive_media"):
+                            elif eff_img_source in ("stock_auto", "my_folder", "mixed") and sh.source_type in ("stock_video", "stock_photo", "archive_media"):
                                 pref = (
                                     "archive_media"
                                     if sh.source_type == "archive_media"
@@ -3497,6 +3649,7 @@ class JobManager:
                                 allowed_providers=active_provs,
                                 episode_scope=draft_cache_key,
                                 contextual_broll_query=getattr(sh_obj, "contextual_broll_query", "") or "",
+                                ambient_only=(eff_img_source == "mixed"),
                             )
                             return sh_i, sh_obj, hit_res
 
@@ -3528,6 +3681,7 @@ class JobManager:
                                                     allowed_providers=active_provs,
                                                     episode_scope=draft_cache_key,
                                                     contextual_broll_query=getattr(sh, "contextual_broll_query", "") or "",
+                                                    ambient_only=(eff_img_source == "mixed"),
                                                 )
                                                 if retry_hit:
                                                     asset_id, lpath, actual_t, audit_info = retry_hit
@@ -3543,14 +3697,18 @@ class JobManager:
                                         else:
                                             sh.source_type = "stock_video"
                                         prov_name = (audit_info or {}).get("provider", actual_t)
-                                        q_toks = {t for t in str(sh.stock_query or "").lower().split() if len(t) >= 3}
-                                        title_low = str((audit_info or {}).get("title") or "").lower()
-                                        if q_toks and any(t in title_low for t in q_toks):
-                                            sh.review_status = "green"
-                                            sh.review_note = f"Stock con coincidencia alta ({prov_name})"
-                                        else:
+                                        if eff_img_source == "mixed":
                                             sh.review_status = "yellow"
-                                            sh.review_note = f"Sugerencia automática ({prov_name}) — revisar coincidencia"
+                                            sh.review_note = f"Ambiente neutro ({prov_name}) — revisar en modo Mixto"
+                                        else:
+                                            q_toks = {t for t in str(sh.stock_query or "").lower().split() if len(t) >= 3}
+                                            title_low = str((audit_info or {}).get("title") or "").lower()
+                                            if q_toks and any(t in title_low for t in q_toks):
+                                                sh.review_status = "green"
+                                                sh.review_note = f"Stock con coincidencia alta ({prov_name})"
+                                            else:
+                                                sh.review_status = "yellow"
+                                                sh.review_note = f"Sugerencia automática ({prov_name}) — revisar coincidencia"
                                         if audit_info:
                                             clip.visual_credits_audit.append({"shot_id": sh.id, **audit_info})
                                         self._append_log(
@@ -3585,6 +3743,11 @@ class JobManager:
                                         items_total=total_shots,
                                     )
                                     self._save_job(job)
+                        # Include CC-BY background music attribution if active
+                        _, bgm_audit_p4, _ = self._resolve_job_bg_music(job, profile)
+                        if bgm_audit_p4 and not any(a.get("shot_id") == "bgm" for a in clip.visual_credits_audit):
+                            clip.visual_credits_audit.append(bgm_audit_p4)
+
                         # Write per-clip license audit manifest inside processing/<job_id>/clips/<clip_id>/licencias.txt
                         lic_txt_proc = cdir / "licencias.txt"
                         _, lic_warns = write_clip_license_manifest(
@@ -3605,6 +3768,23 @@ class JobManager:
                         clip.storyboard = sb
 
                     if not ass_path.exists() or not clip.subtitle_lines:
+                        if not clip.subtitles_edited and clip.mapped_words:
+                            corrected_words, n_fixed = proofread_words_with_context(
+                                words=clip.mapped_words,
+                                llm=get_llm(),
+                                visual_bible=job.visual_bible,
+                                episode_name=job.episode_name,
+                                language=profile.language or job.detected_language or "es",
+                                episode_glossary=job.episode_glossary,
+                            )
+                            sync_cost()
+                            if n_fixed > 0:
+                                clip.mapped_words = corrected_words
+                                self._append_log(
+                                    job,
+                                    f"[{clip.id}] Corrección contextual de subtítulos: {n_fixed} palabra(s) corregida(s).",
+                                    log_cb=log_cb,
+                                )
                         hook_on = (
                             False
                             if clip.intro_curtain_enabled
@@ -3765,7 +3945,12 @@ class JobManager:
                     clip.thumbnail_path = str(thumb_jpg)
                     clip.render_completed = True
                     clip.burned_subtitles = bool(eff_subs)
+                    out_srt = self._export_clip_srt(clip, job, out_mp4)
                     per_clip_pct[clip.id] = 100.0
+
+                    _, bgm_audit_p5, _ = self._resolve_job_bg_music(job, profile)
+                    if bgm_audit_p5 and not any(a.get("shot_id") == "bgm" for a in clip.visual_credits_audit):
+                        clip.visual_credits_audit.append(bgm_audit_p5)
 
                     _, out_lic_warns = write_clip_license_manifest(
                         dest_path=lic_txt,
@@ -3783,52 +3968,17 @@ class JobManager:
                 rendered_dur = get_audio_duration(out_mp4, self.settings) if out_mp4.exists() else (
                     clip.edl.edited_duration if clip.edl else 0.0
                 )
-                pre_dur = 0.0
-                if (job.project_type == "content_creation" or clip.clip_type == "full_content") and clip.content_hook and clip.content_hook.enabled:
-                    pre_dur = float(clip.content_hook.audio_duration_sec or 0.0)
-                elif clip.intro_curtain_enabled and clip.intro_curtain_presentation != "visual_banner_no_voice":
-                    pre_dur = float(clip.intro_curtain_duration_sec or 0.0)
-                sidecar = {
-                    "job_id": job.job_id,
-                    "clip_id": clip.id,
-                    "profile_id": job.profile_id,
-                    "project_type": job.project_type,
-                    "episode_name": job.episode_name,
-                    "clip_type": clip.clip_type,
-                    "aspect_ratio": clip.aspect_ratio,
-                    "score": clip.score,
-                    "burned_subtitles": bool(eff_subs),
-                    "pre_block_duration_sec": round(pre_dur, 3),
-                    "narrative_archetype": clip.narrative_archetype,
-                    "speakers_detected": clip.speakers_detected,
-                    "speaker_color_map": clip.speaker_color_map,
-                    "visual_hook_enabled": clip.visual_hook_enabled,
-                    "visual_hook_end_sec": clip.visual_hook_end_sec,
-                    "visual_hook_spoken_text": clip.visual_hook_spoken_text,
-                    "intro_curtain_enabled": bool(clip.intro_curtain_enabled),
-                    "intro_curtain_presentation": clip.intro_curtain_presentation,
-                    "intro_curtain_text": clip.intro_curtain_text,
-                    "intro_curtain_banner_text": clip.intro_curtain_banner_text,
-                    "intro_curtain_phrases": clip.intro_curtain_phrases,
-                    "intro_curtain_duration_sec": clip.intro_curtain_duration_sec,
-                    "truncated_ending": bool(clip.truncated_ending),
-                    "diarization_confidence": clip.diarization_confidence,
-                    "content_focus_preset": job.content_focus_preset or profile.content_focus_preset,
-                    "user_focus_prompt": job.user_focus_prompt or profile.user_focus_prompt,
-                    "outro_curtain_enabled": bool(clip.outro_curtain_enabled),
-                    "outro_curtain_duration_sec": clip.outro_curtain_duration_sec,
-                    "outro_curtain_audio_mode": profile.outro_curtain.audio_mode if clip.outro_curtain_enabled else None,
-                    "visual_credits_audit": clip.visual_credits_audit,
-                    "license_warnings": clip.license_warnings,
-                    "license_manifest_filename": lic_txt.name,
-                    "standalone_packaging": clip.standalone_packaging,
-                    "duration_sec": round(rendered_dur, 3),
-                    "video_filename": out_mp4.name,
-                    "thumbnail_filename": thumb_jpg.name,
-                    "summary": clip.summary,
-                    "metadata": clip.metadata.model_dump(),
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                }
+                sidecar = self._build_render_sidecar(
+                    job=job,
+                    clip=clip,
+                    profile=profile,
+                    out_mp4=out_mp4,
+                    thumb_jpg=thumb_jpg,
+                    lic_txt=lic_txt,
+                    out_srt=out_srt,
+                    eff_subs=bool(eff_subs),
+                    rendered_dur=rendered_dur,
+                )
                 meta_json.write_text(json.dumps(sidecar, indent=2, ensure_ascii=False), encoding="utf-8")
 
                 self._append_log(

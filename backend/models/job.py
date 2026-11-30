@@ -265,6 +265,8 @@ class ClipCandidate(BaseModel):
     storyboard: Optional[StoryboardPlan] = None
     subtitle_lines: list[EditableSubtitleLine] = Field(default_factory=list)
     ass_path: Optional[str] = None
+    srt_path: Optional[str] = None
+    subtitles_edited: bool = False
 
     # Populated during Phase 5 (Render)
     rendered_video_path: Optional[str] = None
@@ -337,6 +339,11 @@ class JobState(BaseModel):
     render_policy: RenderPolicy = "autopilot"
     content_aspect_mode: Optional[ContentAspectMode] = None
     subtitles_enabled: Optional[bool] = None
+    bg_music_enabled: Optional[bool] = None
+    bg_music_mode: Literal["default", "preset", "custom", "none"] = "default"
+    bg_music_track_id: Optional[str] = None
+    bg_music_custom_path: Optional[str] = None
+    bg_music_volume_db: Optional[float] = None
     episode_name: str
     source_audio_path: str
     audio_duration_sec: float = 0.0

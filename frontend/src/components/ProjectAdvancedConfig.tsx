@@ -18,6 +18,7 @@ import {
   type IntroCurtainMode,
   type IntroCurtainPresentation,
   type MediaProviderId,
+  type MusicTrackItem,
   type OutroAudioMode,
   type OutroCurtainConfig,
   type PodcasterProfile,
@@ -127,6 +128,7 @@ export function ProjectAdvancedConfig({
   const [outroTtsMsg, setOutroTtsMsg] = useState<string | null>(null);
   const [curtainPreviewPane, setCurtainPreviewPane] = useState<"intro" | "outro">("intro");
   const [curtainPreviewAspect, setCurtainPreviewAspect] = useState<"9:16" | "16:9">("9:16");
+  const [musicLibrary, setMusicLibrary] = useState<MusicTrackItem[]>([]);
 
   useEffect(() => {
     api.getTtsVoices().then((cat) => {
@@ -137,6 +139,7 @@ export function ProjectAdvancedConfig({
 
   useEffect(() => {
     api.listFonts(draft.id || undefined).then(setFonts).catch(() => {});
+    api.listMusicLibrary(draft.id || undefined).then(setMusicLibrary).catch(() => {});
     const oc = draft.outro_curtain;
     if (draft.id && oc?.cached_tts_filename) {
       setOutroAudioPreviewUrl(api.profileAudioUrl(draft.id, oc.cached_tts_filename));
@@ -1496,43 +1499,139 @@ export function ProjectAdvancedConfig({
               </div>
             </div>
 
-            <div className="studio-card-subtle p-4 space-y-2">
-              <div className="flex items-center gap-2 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-                <Music className="h-4 w-4" style={{ color: "var(--accent)" }} aria-hidden="true" />
-                Música de fondo sutil (opcional)
-              </div>
-              <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
-                Archivo actual: {draft.audio.bg_music_filename || "Ninguno"}
-              </p>
-              <div className="flex flex-wrap items-center gap-3">
-                <input
-                  type="file"
-                  accept=".mp3,.wav,.m4a,.ogg"
-                  aria-label="Subir música de fondo"
-                  onChange={async (e) => {
-                    const f = e.target.files?.[0];
-                    if (!f) return;
-                    const base = await resolvePersistedId();
-                    const updated = await api.uploadBgMusic(base.id, f);
-                    onChange(structuredClone(updated));
-                    onProfilePersisted?.(updated);
-                    onAnnounce("Música de fondo cargada.");
-                  }}
-                  className="text-xs"
-                />
-                <label className="text-xs tabular-nums" style={{ color: "var(--ink-secondary)" }}>
-                  Volumen: {draft.audio.bg_music_volume_db} dB
+            <div className="studio-card-subtle space-y-3 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
+                  <Music className="h-4 w-4" style={{ color: "var(--accent)" }} aria-hidden="true" />
+                  Música de fondo y volumen
+                </div>
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
                   <input
-                    type="range"
-                    min={-42}
-                    max={-12}
-                    value={draft.audio.bg_music_volume_db}
+                    type="checkbox"
+                    checked={Boolean(draft.audio.bg_music_enabled ?? Boolean(draft.audio.bg_music_filename))}
                     onChange={(e) =>
-                      onChange({ ...draft, audio: { ...draft.audio, bg_music_volume_db: Number(e.target.value) } })
+                      onChange({
+                        ...draft,
+                        audio: {
+                          ...draft.audio,
+                          bg_music_enabled: e.target.checked,
+                          bg_music_track_id: draft.audio.bg_music_track_id || "doc_deep_haze",
+                        },
+                      })
                     }
-                    className="ml-2 align-middle"
+                    className="h-4 w-4"
                   />
+                  Activar música de fondo
                 </label>
+              </div>
+
+              <div className="space-y-2.5 text-xs">
+                <div>
+                  <label htmlFor="adv-bgm-track" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                    Pista por defecto (pack libre de derechos para YouTube)
+                  </label>
+                  <select
+                    id="adv-bgm-track"
+                    value={draft.audio.bg_music_track_id || "doc_deep_haze"}
+                    onChange={(e) =>
+                      onChange({
+                        ...draft,
+                        audio: { ...draft.audio, bg_music_track_id: e.target.value },
+                      })
+                    }
+                    className="studio-input mt-1 w-full px-2.5 py-1.5 text-xs"
+                  >
+                    {musicLibrary
+                      .filter((t) => t.scope === "bundled")
+                      .map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.title} — {t.mood}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                {(() => {
+                  const activePreview = draft.audio.bg_music_filename && draft.id
+                    ? api.profileAudioUrl(draft.id, draft.audio.bg_music_filename)
+                    : musicLibrary.find((t) => t.id === (draft.audio.bg_music_track_id || "doc_deep_haze"))?.preview_url;
+                  return activePreview ? (
+                    <audio controls preload="none" src={activePreview} className="h-8 w-full" />
+                  ) : null;
+                })()}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <span style={{ color: "var(--ink-secondary)" }}>
+                    Pista propia del proyecto:{" "}
+                    <strong style={{ color: "var(--ink-primary)" }}>
+                      {draft.audio.bg_music_filename || "Usando pista del pack"}
+                    </strong>
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <label className="studio-btn-secondary cursor-pointer px-2.5 py-1 font-semibold">
+                      Subir pista propia
+                      <input
+                        type="file"
+                        accept=".mp3,.wav,.m4a,.ogg"
+                        aria-label="Subir música de fondo"
+                        onChange={async (e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          const base = await resolvePersistedId();
+                          const updated = await api.uploadBgMusic(base.id, f);
+                          onChange(structuredClone(updated));
+                          onProfilePersisted?.(updated);
+                          api.listMusicLibrary(base.id).then(setMusicLibrary).catch(() => {});
+                          onAnnounce("Música de fondo cargada.");
+                        }}
+                        className="sr-only"
+                      />
+                    </label>
+                    {draft.audio.bg_music_filename && draft.id && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const updated = await api.deleteBgMusic(draft.id);
+                          onChange(structuredClone(updated));
+                          onProfilePersisted?.(updated);
+                          api.listMusicLibrary(draft.id).then(setMusicLibrary).catch(() => {});
+                          onAnnounce("Pista propia quitada; se usará el pack por defecto.");
+                        }}
+                        className="studio-btn-secondary px-2.5 py-1 font-semibold"
+                        style={{ color: "var(--danger)" }}
+                      >
+                        Quitar propia
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <label className="flex-1 text-xs tabular-nums" style={{ color: "var(--ink-secondary)" }}>
+                    Volumen música: <strong>{draft.audio.bg_music_volume_db} dB</strong>
+                    <input
+                      type="range"
+                      min={-42}
+                      max={-10}
+                      value={draft.audio.bg_music_volume_db}
+                      onChange={(e) =>
+                        onChange({ ...draft, audio: { ...draft.audio, bg_music_volume_db: Number(e.target.value) } })
+                      }
+                      className="mt-1 block w-full"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2 font-medium" style={{ color: "var(--ink-primary)" }}>
+                    <input
+                      type="checkbox"
+                      checked={draft.audio.bg_music_auto_ducking ?? true}
+                      onChange={(e) =>
+                        onChange({ ...draft, audio: { ...draft.audio, bg_music_auto_ducking: e.target.checked } })
+                      }
+                      className="h-4 w-4"
+                    />
+                    Auto-ducking al hablar
+                  </label>
+                </div>
               </div>
             </div>
           </div>

@@ -547,6 +547,7 @@ class StockFetcher:
         spoken_context: str,
         visual_bible: dict[str, Any],
         llm: OpenRouterClient,
+        ambient_only: bool = False,
     ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
         """Show a numbered 3x2 contact sheet to OPENROUTER_MODEL_FAST to pick the most coherent visual."""
         top_cands = candidates[:6]
@@ -566,8 +567,8 @@ class StockFetcher:
                 continue
 
         if not valid_cands:
-            return top_cands[0], None
-        if len(valid_cands) == 1:
+            return (None, None) if ambient_only else (top_cands[0], None)
+        if len(valid_cands) == 1 and not ambient_only:
             return valid_cands[0], None
 
         sheet = _build_contact_sheet(thumb_bytes)
@@ -582,11 +583,20 @@ class StockFetcher:
             for i, c in enumerate(valid_cands)
         )
 
+        ambient_rule = (
+            "\nMODO AMBIENTE NEUTRO (MIXTO) ESTRICTO: En este modo SOLO puedes aceptar escenas ambientales neutras "
+            "(nubes, cielo, paisajes, arquitectura general, atmósferas limpias coherentes con la época y el tono). "
+            "RECHAZA (selected=0) cualquier candidato que muestre personas reconocibles en primer plano, modelos/vehículos "
+            "específicos erróneos, texto/marcas de agua o elementos anacrónicos modernos.\n"
+            if ambient_only
+            else ""
+        )
         sys_prompt = (
             "Eres Supervisor Visual de cine documental y montaje vertical. Ves un mosaico numerado (1..N) de candidatos.\n"
             "Elige el candidato que MEJOR ilustra lo que dice el locutor en ese instante, con encuadre limpio, sin marcas de agua, sin texto molesto "
             "y 100% coherente con la época, el tono y la estética visual descrita para el episodio.\n"
-            "REGLA ESTRICTA DE COHERENCIA Y RELEVANCIA: Si el episodio pertenece a una época o estética concreta y TODOS los candidatos muestran "
+            + ambient_rule
+            + "REGLA ESTRICTA DE COHERENCIA Y RELEVANCIA: Si el episodio pertenece a una época o estética concreta y TODOS los candidatos muestran "
             "elementos anacrónicos evidentes respecto a esa ambientación (pantallas modernas en tema histórico, oficinas actuales, etc.) o no tienen ninguna relación ni atmosférica ni temática con el audio, "
             "DEVUELVE `selected=0` y sugiere un `refined_query` visual o atmosférico neutro muy concreto en INGLÉS de 2 a 4 palabras acorde con esa época y el audio. Responde en JSON estricto."
         )
@@ -609,7 +619,7 @@ class StockFetcher:
                 return None, (ref_q or None)
         except Exception:
             pass
-        return valid_cands[0], None
+        return (None, None) if ambient_only else (valid_cands[0], None)
 
     def _download_candidate(
         self,
@@ -692,6 +702,7 @@ class StockFetcher:
         allowed_providers: Optional[list[str]] = None,
         episode_scope: Optional[str] = None,
         contextual_broll_query: str = "",
+        ambient_only: bool = False,
     ) -> Optional[tuple[str, Path, str, Optional[dict[str, Any]]]]:
         """Fetch an orientation-strict HD asset from allowed providers, verified for free license & VLM relevance."""
         used = used_ids if used_ids is not None else set()
@@ -741,15 +752,20 @@ class StockFetcher:
                 q_toks = {w for w in re.findall(r"[a-z0-9]+", clean_query.lower()) if len(w) >= 4}
                 lbl_toks = set(re.findall(r"[a-z0-9]+", str(chosen.get("label") or "").lower()))
                 obvious_hit = len(arch_cands) <= 2 or (len(q_toks) > 0 and len(q_toks & lbl_toks) >= min(2, len(q_toks)))
-                if enable_vlm and llm and vlm_checks < max_vlm_checks and not obvious_hit:
+                if enable_vlm and llm and vlm_checks < max_vlm_checks and (not obvious_hit or ambient_only):
                     vlm_checks += 1
-                    picked, _ = self._vlm_pick_best_candidate(arch_cands, clean_query, spoken_context, bible, llm)
+                    picked, _ = self._vlm_pick_best_candidate(
+                        arch_cands, clean_query, spoken_context, bible, llm, ambient_only=ambient_only
+                    )
                     if picked:
                         chosen = picked
-                dl = self._download_candidate(chosen, clean_query, orientation, episode_scope=effective_scope)
-                if dl:
-                    used.add(dl[0])
-                    return dl
+                    elif ambient_only:
+                        chosen = None
+                if chosen is not None:
+                    dl = self._download_candidate(chosen, clean_query, orientation, episode_scope=effective_scope)
+                    if dl:
+                        used.add(dl[0])
+                        return dl
             # Fall back to normal stock photo/video if enabled
             prefer_type = "video"
 
@@ -819,9 +835,11 @@ class StockFetcher:
             if not cands:
                 continue
 
-            if enable_vlm and llm and vlm_checks < max_vlm_checks and (q != fallback_q or bool(spoken_context.strip())):
+            if enable_vlm and llm and vlm_checks < max_vlm_checks and (ambient_only or q != fallback_q or bool(spoken_context.strip())):
                 vlm_checks += 1
-                picked, refined_q = self._vlm_pick_best_candidate(cands, q, spoken_context, bible, llm)
+                picked, refined_q = self._vlm_pick_best_candidate(
+                    cands, q, spoken_context, bible, llm, ambient_only=ambient_only
+                )
                 if picked is None:
                     if archive_providers and bible.get("prefer_historical_archive"):
                         arch_fb = self.archive_fetcher.search_candidates(
@@ -842,6 +860,8 @@ class StockFetcher:
                                 return dl_arch
                     if refined_q and refined_q not in tried:
                         queries_to_try.insert(idx, refined_q)
+                        continue
+                    if ambient_only:
                         continue
                 chosen = picked or cands[0]
             else:

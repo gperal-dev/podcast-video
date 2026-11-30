@@ -19,7 +19,12 @@ from backend.config import get_settings
 from backend.core.audio_analyzer import get_audio_duration
 from backend.core.image_gen import ai_previews_dir
 from backend.core.image_utils import IMAGE_FILE_EXTENSIONS, ensure_browser_previewable_path
-from backend.core.subtitle_engine import generate_ass_from_edited_lines, generate_ass_from_words
+from backend.core.subtitle_engine import (
+    generate_ass_from_edited_lines,
+    generate_ass_from_words,
+    generate_srt_from_edited_lines,
+    generate_srt_from_words,
+)
 from backend.core.transcriber import transcribe_spans_precision
 from backend.core.video_renderer import burn_subtitles_onto_video
 from backend.models.job import EditableSubtitleLine, WordTimestamp
@@ -66,6 +71,8 @@ def list_gallery(
         thumb_rel = thumb_path.relative_to(out_root).as_posix() if thumb_path.exists() else None
         lic_path = mp4_path.with_suffix(".licencias.txt")
         lic_rel = lic_path.relative_to(out_root).as_posix() if lic_path.exists() else None
+        srt_path = mp4_path.with_suffix(".srt")
+        srt_rel = srt_path.relative_to(out_root).as_posix() if srt_path.exists() else None
         items.append(
             {
                 "id": sidecar.get("clip_id") or mp4_path.stem,
@@ -84,6 +91,8 @@ def list_gallery(
                 "video_url": f"/api/media/output/{rel}",
                 "thumbnail_url": f"/api/media/output/{thumb_rel}" if thumb_rel else None,
                 "license_manifest_url": f"/api/media/output/{lic_rel}?download=1" if lic_rel else None,
+                "srt_url": f"/api/media/output/{srt_rel}?download=1" if srt_rel else None,
+                "srt_filename": srt_path.name if srt_rel else None,
                 "summary": sidecar.get("summary", ""),
                 "metadata": sidecar.get("metadata", {}),
                 "narrative_archetype": sidecar.get("narrative_archetype", "mini_historia"),
@@ -425,7 +434,37 @@ def burn_subtitles_to_generated_video(request: Request, body: BurnSubtitlesReque
 
         burn_subtitles_onto_video(mp4_path=mp4_path, ass_path=tmp_ass, font_path=font_path, settings=settings)
 
+        out_srt = mp4_path.with_suffix(".srt")
+        if not out_srt.exists():
+            pre_txt = str(sidecar.get("intro_curtain_text") or "").strip()
+            if clip_obj is not None and clip_obj.subtitle_lines and getattr(clip_obj, "subtitles_edited", False):
+                generate_srt_from_edited_lines(
+                    edited_lines=clip_obj.subtitle_lines,
+                    output_srt_path=out_srt,
+                    time_offset_sec=offset,
+                    pre_block_text=pre_txt,
+                    pre_block_duration_sec=offset,
+                )
+            elif clip_obj is not None and clip_obj.mapped_words:
+                generate_srt_from_words(
+                    words=clip_obj.mapped_words,
+                    output_srt_path=out_srt,
+                    time_offset_sec=offset,
+                    pre_block_text=pre_txt,
+                    pre_block_duration_sec=offset,
+                )
+            elif clip_obj is not None and clip_obj.subtitle_lines:
+                generate_srt_from_edited_lines(
+                    edited_lines=clip_obj.subtitle_lines,
+                    output_srt_path=out_srt,
+                    time_offset_sec=offset,
+                    pre_block_text=pre_txt,
+                    pre_block_duration_sec=offset,
+                )
+
     sidecar["burned_subtitles"] = True
+    if mp4_path.with_suffix(".srt").exists():
+        sidecar["srt_filename"] = mp4_path.with_suffix(".srt").name
     if meta_path.exists():
         meta_path.write_text(json.dumps(sidecar, indent=2, ensure_ascii=False), encoding="utf-8")
     if job_obj is not None and clip_obj is not None:

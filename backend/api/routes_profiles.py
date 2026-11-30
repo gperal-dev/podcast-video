@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from backend.config import get_settings
 from backend.core.image_gen import ai_previews_dir, generate_preview_image
 from backend.core.image_utils import IMAGE_FILE_EXTENSIONS, normalize_uploaded_image
+from backend.core.music_library import list_music_library
 from backend.core.profile_store import ProfileStore, slugify
 from backend.core.tts_engine import (
     generate_voice_preview,
@@ -449,6 +450,38 @@ def upload_profile_font(profile_id: str, file: UploadFile = File(...)) -> Podcas
     return store.save_profile(profile)
 
 
+@router.get("/music/library")
+def get_music_library(profile_id: Optional[str] = None) -> list[dict[str, Any]]:
+    """Return bundled royalty-free tracks and optional profile custom music track."""
+    cfg = get_settings()
+    store = _store()
+    prof_audio_dir: Optional[Path] = None
+    custom_name: Optional[str] = None
+    if profile_id:
+        try:
+            prof = store.get_profile(profile_id)
+            prof_audio_dir = store.audio_dir(profile_id)
+            custom_name = prof.audio.bg_music_filename
+        except FileNotFoundError:
+            pass
+    return list_music_library(
+        cfg.music_dir,
+        profile_audio_dir=prof_audio_dir,
+        profile_custom_filename=custom_name,
+        profile_id=profile_id,
+    )
+
+
+@router.get("/music/file/{filename}")
+def get_bundled_music_file(filename: str) -> FileResponse:
+    """Safely serve a bundled royalty-free background music MP3."""
+    mdir = get_settings().music_dir.resolve()
+    target = (mdir / filename).resolve()
+    if not target.is_relative_to(mdir) or not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="Pista musical no encontrada.")
+    return FileResponse(target, media_type="audio/mpeg")
+
+
 @router.post("/profiles/{profile_id}/bg-music", response_model=PodcasterProfile)
 def upload_bg_music(profile_id: str, file: UploadFile = File(...)) -> PodcasterProfile:
     store = _store()
@@ -467,6 +500,29 @@ def upload_bg_music(profile_id: str, file: UploadFile = File(...)) -> PodcasterP
         shutil.copyfileobj(file.file, out)
 
     profile.audio.bg_music_filename = safe_name
+    profile.audio.bg_music_enabled = True
+    return store.save_profile(profile)
+
+
+@router.delete("/profiles/{profile_id}/bg-music", response_model=PodcasterProfile)
+def delete_bg_music(profile_id: str) -> PodcasterProfile:
+    """Remove custom uploaded background music file from profile, keeping bundled track selection."""
+    store = _store()
+    try:
+        profile = store.get_profile(profile_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    old_name = profile.audio.bg_music_filename
+    if old_name:
+        adir = store.audio_dir(profile_id).resolve()
+        old_path = (adir / old_name).resolve()
+        if old_path.is_relative_to(adir) and old_path.exists():
+            try:
+                old_path.unlink()
+            except Exception:
+                pass
+    profile.audio.bg_music_filename = None
     return store.save_profile(profile)
 
 

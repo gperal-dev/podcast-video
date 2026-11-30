@@ -1072,7 +1072,15 @@ def _audit_my_folder_assignments(
     return out
 
 
-def _build_my_folder_prompt(profile: PodcasterProfile) -> str:
+def _build_my_folder_prompt(profile: PodcasterProfile, mixed_mode: bool = False) -> str:
+    mixed_clause = (
+        "\n9. MODO MIXTO ACTIVO: Para cualquier tramo sin foto exacta en tu carpeta, `contextual_broll_query` debe ser "
+        "OBLIGATORIAMENTE una búsqueda AMBIENTAL NEUTRA de 2-4 palabras en inglés acorde con la época y tono del vídeo "
+        "(ej. 'dramatic dark clouds sky', 'misty mountain horizon dusk', 'vintage stone architecture fog', 'rainy night city lights'), "
+        "NUNCA personas concretas ni modelos/vehículos específicos que puedan salir mal.\n"
+        if mixed_mode
+        else ""
+    )
     return (
         "Eres Director Visual documental de élite. Emparejas CADA tramo hablado de un vídeo con las fotos de la carpeta del usuario con criterio cinematográfico profesional.\n"
         "REGLAS ESTRICTAS:\n"
@@ -1084,6 +1092,7 @@ def _build_my_folder_prompt(profile: PodcasterProfile) -> str:
         "6. `thematic_photo_ids`: máximo 2 `photo_id` del mismo subtema/época SOLO como alternativa si no hay foto exacta (o para evitar repetir siempre la misma foto).\n"
         "7. `matched_photo_id`: mejor `photo_id` (o null), `confidence`: 'high'|'medium'|'low'|'none', `rationale`: 1 frase corta en español justificando la elección o advirtiendo si es aproximada.\n"
         "8. `stock_query` y `contextual_broll_query`: 2-4 palabras en INGLÉS.\n"
+        + mixed_clause
         + _hyper_specific_visual_rules(profile.language)
         + '\nResponde JSON estricto: {"shots": [{"index": 0, "requested_visual": "...", "exact_photo_ids": [], "thematic_photo_ids": [], "matched_photo_id": "...|null", "confidence": "high|medium|low|none", "rationale": "...", "stock_query": "...", "contextual_broll_query": "...", "visual_suggestion": "..."}]}.'
     )
@@ -1102,6 +1111,7 @@ def build_my_folder_storyboard(
     episode_use_counts: Optional[dict[str, int]] = None,
     episode_glossary: Optional[dict[str, str]] = None,
     processing_dir: Optional[Path] = None,
+    mixed_mode: bool = False,
 ) -> StoryboardPlan:
     """Assign user's folder/profile photos per scene with vision indexing, batched context matching, variant rotation, and optional contextual stock fallback."""
     catalog: list[dict[str, Any]] = []
@@ -1137,6 +1147,15 @@ def build_my_folder_storyboard(
                 )
 
     if not catalog:
+        if mixed_mode:
+            # In Mixta mode with an empty folder, leave neutral-ambient stock slots marked for review
+            return build_manual_storyboard(
+                clip=clip,
+                profile=profile,
+                llm=llm,
+                visual_bible=visual_bible,
+                empty_note="Sin fotos en carpeta (modo Mixto)",
+            )
         return build_manual_storyboard(
             clip=clip,
             profile=profile,
@@ -1188,7 +1207,7 @@ def build_my_folder_storyboard(
 
         manifest_block = "FOTOS DISPONIBLES EN CARPETA DEL USUARIO:\n" + "\n".join(manifest_lines)
         nouns_str = ", ".join(str(x) for x in (bible.get("proper_nouns") or [])[:20] if x)
-        sys_p = _build_my_folder_prompt(profile)
+        sys_p = _build_my_folder_prompt(profile, mixed_mode=mixed_mode)
 
         batch_sz = len(chunks) if len(chunks) <= 14 else 12
         for b_start in range(0, len(chunks), batch_sz):
@@ -1255,7 +1274,9 @@ def build_my_folder_storyboard(
                 "confidence": "high" if lex_exact else "medium",
             }
 
-    use_contextual_stock = getattr(profile.visual, "folder_missing_fallback", "reuse_folder") == "contextual_stock"
+    use_contextual_stock = mixed_mode or (
+        getattr(profile.visual, "folder_missing_fallback", "reuse_folder") == "contextual_stock"
+    )
     assigned = assign_photos_with_rotation(
         scene_count=len(chunks),
         catalog=catalog,
@@ -1306,7 +1327,14 @@ def build_my_folder_storyboard(
                 if c_fix.get("reason"):
                     rationale = f"Ajuste editorial: {c_fix['reason']}"
             elif c_action in ("flag_low", "flag_filler"):
-                critic_flag = c_action
+                if mixed_mode and c_action == "flag_filler":
+                    chosen_photo = None
+                    tier = "none"
+                    is_repeat = False
+                    repeated_from = None
+                    confidence = "none"
+                else:
+                    critic_flag = c_action
                 if c_fix.get("reason"):
                     rationale = c_fix["reason"]
 
@@ -1353,20 +1381,27 @@ def build_my_folder_storyboard(
                 )
             )
         else:
-            # Missing match and advanced setting 'contextual_stock' enabled: resolve via context-safe stock in Phase 4
+            # Missing match and mixed/contextual_stock enabled: resolve via context-safe ambient stock in Phase 4
             stock_stype = "archive_media" if prefer_archive else "stock_video"
+            if mixed_mode:
+                ai_badge = "Ambiente neutro (modo Mixto)"
+                ai_detail = (
+                    "Sin foto específica en tu carpeta; se asignó stock ambiental neutro "
+                    "acorde a la época para revisar."
+                )
+                r_note = f"{ai_req} → {ai_badge}" if ai_req else ai_badge
             raw_shots.append(
                 StoryboardShot(
                     id=f"shot_{idx + 1:02d}",
                     start=float(ch["start"]),
                     end=float(ch["end"]),
                     source_type=stock_stype,  # type: ignore[arg-type]
-                    stock_query=ctx_q or q,
+                    stock_query=(ctx_q or fallback_query) if mixed_mode else (ctx_q or q),
                     contextual_broll_query=ctx_q,
                     reason=spoken[:180],
                     spoken_text=spoken[:320],
                     visual_suggestion=v_sugg[:160],
-                    review_status=r_status,
+                    review_status="yellow" if mixed_mode else r_status,
                     review_note=r_note,
                     ai_requested_visual=ai_req,
                     ai_decision_badge=ai_badge,

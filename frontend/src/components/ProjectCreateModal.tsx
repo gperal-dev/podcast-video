@@ -8,7 +8,9 @@ import {
   Film,
   FolderOpen,
   Image as ImageIcon,
+  Layers,
   Mic2,
+  Music,
   Plus,
   Save,
   Sliders,
@@ -24,6 +26,7 @@ import {
 } from "./ProjectAdvancedConfig";
 import {
   type ImageSourceMode,
+  type MusicTrackItem,
   type PodcasterProfile,
   type ProjectType,
   type RenderPolicy,
@@ -126,8 +129,11 @@ function buildBlankProfile(template?: PodcasterProfile): PodcasterProfile {
       crossfade_ms: 20,
       target_lufs: -14,
       level_multi_speaker_voices: true,
+      bg_music_enabled: false,
+      bg_music_track_id: "doc_deep_haze",
       bg_music_filename: null,
-      bg_music_volume_db: -26,
+      bg_music_volume_db: -24,
+      bg_music_auto_ducking: true,
     },
     custom_images: [],
     visual: {
@@ -210,11 +216,13 @@ export function ProjectCreateModal({
   const [userInput, setUserInput] = useState("");
   const [customPlatform, setCustomPlatform] = useState("");
   const [customFocus, setCustomFocus] = useState("");
+  const [musicLibrary, setMusicLibrary] = useState<MusicTrackItem[]>([]);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
+      api.listMusicLibrary().then(setMusicLibrary).catch(() => {});
       if (editingProfile) {
         const cloned = structuredClone(editingProfile);
         cloned.channel_users = cloned.channel_users || [];
@@ -537,11 +545,11 @@ export function ProjectCreateModal({
         <div className="text-base font-bold" style={{ color: "var(--ink-primary)" }}>
           ¿De dónde salen las fotos?
         </div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <button
             type="button"
             onClick={() => handleImageSourceChange("stock_auto")}
-            className="studio-card flex min-h-[140px] flex-col items-center justify-center gap-3 p-5 text-center transition hover:shadow-sm"
+            className="studio-card flex min-h-[140px] flex-col items-center justify-center gap-3 p-4 text-center transition hover:shadow-sm"
             style={{
               borderWidth: effectiveImageSource === "stock_auto" ? "2px" : "1px",
               borderColor: effectiveImageSource === "stock_auto" ? "var(--accent)" : "var(--border-subtle)",
@@ -549,7 +557,7 @@ export function ProjectCreateModal({
             }}
           >
             <ImageIcon
-              className="h-8 w-8"
+              className="h-7 w-7"
               style={{ color: effectiveImageSource === "stock_auto" ? "var(--accent)" : "var(--ink-secondary)" }}
             />
             <span className="text-sm font-bold" style={{ color: "var(--ink-primary)" }}>
@@ -563,7 +571,7 @@ export function ProjectCreateModal({
           <button
             type="button"
             onClick={() => handleImageSourceChange("my_folder")}
-            className="studio-card flex min-h-[140px] flex-col items-center justify-center gap-3 p-5 text-center transition hover:shadow-sm"
+            className="studio-card flex min-h-[140px] flex-col items-center justify-center gap-3 p-4 text-center transition hover:shadow-sm"
             style={{
               borderWidth: effectiveImageSource === "my_folder" ? "2px" : "1px",
               borderColor: effectiveImageSource === "my_folder" ? "var(--accent)" : "var(--border-subtle)",
@@ -571,7 +579,7 @@ export function ProjectCreateModal({
             }}
           >
             <FolderOpen
-              className="h-8 w-8"
+              className="h-7 w-7"
               style={{ color: effectiveImageSource === "my_folder" ? "var(--accent)" : "var(--ink-secondary)" }}
             />
             <span className="text-sm font-bold" style={{ color: "var(--ink-primary)" }}>
@@ -584,8 +592,30 @@ export function ProjectCreateModal({
 
           <button
             type="button"
+            onClick={() => handleImageSourceChange("mixed")}
+            className="studio-card flex min-h-[140px] flex-col items-center justify-center gap-3 p-4 text-center transition hover:shadow-sm"
+            style={{
+              borderWidth: effectiveImageSource === "mixed" ? "2px" : "1px",
+              borderColor: effectiveImageSource === "mixed" ? "var(--accent)" : "var(--border-subtle)",
+              backgroundColor: effectiveImageSource === "mixed" ? "var(--accent-soft)" : "var(--bg-surface)",
+            }}
+          >
+            <Layers
+              className="h-7 w-7"
+              style={{ color: effectiveImageSource === "mixed" ? "var(--accent)" : "var(--ink-secondary)" }}
+            />
+            <span className="text-sm font-bold" style={{ color: "var(--ink-primary)" }}>
+              Mixta
+            </span>
+            <span className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+              Tu carpeta + stock ambiental neutro
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => handleImageSourceChange("manual")}
-            className="studio-card flex min-h-[140px] flex-col items-center justify-center gap-3 p-5 text-center transition hover:shadow-sm"
+            className="studio-card flex min-h-[140px] flex-col items-center justify-center gap-3 p-4 text-center transition hover:shadow-sm"
             style={{
               borderWidth: effectiveImageSource === "manual" ? "2px" : "1px",
               borderColor: effectiveImageSource === "manual" ? "var(--accent)" : "var(--border-subtle)",
@@ -593,7 +623,7 @@ export function ProjectCreateModal({
             }}
           >
             <UploadCloud
-              className="h-8 w-8"
+              className="h-7 w-7"
               style={{ color: effectiveImageSource === "manual" ? "var(--accent)" : "var(--ink-secondary)" }}
             />
             <span className="text-sm font-bold" style={{ color: "var(--ink-primary)" }}>
@@ -605,7 +635,7 @@ export function ProjectCreateModal({
           </button>
         </div>
 
-        {effectiveImageSource === "my_folder" && (
+        {(effectiveImageSource === "my_folder" || effectiveImageSource === "mixed") && (
           <div className="pt-2">
             <label htmlFor="proj-photos-folder" className="block text-xs font-semibold" style={{ color: "var(--ink-secondary)" }}>
               Carpeta de fotos
@@ -701,7 +731,7 @@ export function ProjectCreateModal({
         </div>
       </div>
 
-      <div className="border-t pt-5" style={{ borderColor: "var(--border-subtle)" }}>
+      <div className="space-y-4 border-t pt-5" style={{ borderColor: "var(--border-subtle)" }}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-base font-bold" style={{ color: "var(--ink-primary)" }}>
             ¿Quieres subtítulos en los vídeos?
@@ -720,6 +750,73 @@ export function ProjectCreateModal({
             />
             Incluir subtítulos
           </label>
+        </div>
+
+        <div className="space-y-2 border-t pt-4" style={{ borderColor: "var(--border-subtle)" }}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="text-base font-bold" style={{ color: "var(--ink-primary)" }}>
+                ¿Quieres música de fondo en los vídeos?
+              </span>
+              <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                Con auto-ducking suave al hablar. Puedes cambiar o subir otra al crear cada vídeo.
+              </p>
+            </div>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold" style={{ color: "var(--ink-secondary)" }}>
+              <input
+                type="checkbox"
+                checked={Boolean(draft.audio.bg_music_enabled)}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    audio: {
+                      ...draft.audio,
+                      bg_music_enabled: e.target.checked,
+                      bg_music_track_id: draft.audio.bg_music_track_id || "doc_deep_haze",
+                    },
+                  })
+                }
+                className="h-4 w-4"
+              />
+              Incluir música de fondo
+            </label>
+          </div>
+
+          {Boolean(draft.audio.bg_music_enabled) && musicLibrary.length > 0 && (
+            <div className="studio-card-subtle flex flex-wrap items-center gap-3 p-3 text-xs">
+              <Music className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              <div className="min-w-[200px] flex-1">
+                <label htmlFor="proj-bgm-track" className="block text-[11px] font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                  Pista libre de derechos por defecto
+                </label>
+                <select
+                  id="proj-bgm-track"
+                  value={draft.audio.bg_music_track_id || "doc_deep_haze"}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      audio: { ...draft.audio, bg_music_track_id: e.target.value },
+                    })
+                  }
+                  className="studio-input mt-1 w-full px-2.5 py-1.5 text-xs"
+                >
+                  {musicLibrary
+                    .filter((t) => t.scope === "bundled")
+                    .map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title} — {t.mood}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              {(() => {
+                const chosen = musicLibrary.find((t) => t.id === (draft.audio.bg_music_track_id || "doc_deep_haze"));
+                return chosen?.preview_url ? (
+                  <audio controls preload="none" src={chosen.preview_url} className="h-8 max-w-[230px]" />
+                ) : null;
+              })()}
+            </div>
+          )}
         </div>
       </div>
     </div>

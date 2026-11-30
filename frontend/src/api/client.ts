@@ -11,6 +11,7 @@ import type {
   ImageDisplayMode,
   ImagePriority,
   JobState,
+  MusicTrackItem,
   OutroTTSPreviewResponse,
   PodcasterProfile,
   ProjectWatcherStatus,
@@ -158,11 +159,19 @@ export const api = {
     return jsonReq<PodcasterProfile>(`/api/profiles/${profileId}/fonts`, { method: "POST", body: fd });
   },
 
+  listMusicLibrary: (profileId?: string) =>
+    jsonReq<MusicTrackItem[]>(
+      profileId ? `/api/music/library?profile_id=${encodeURIComponent(profileId)}` : "/api/music/library",
+    ),
+
   uploadBgMusic: (profileId: string, file: File) => {
     const fd = new FormData();
     fd.append("file", file);
     return jsonReq<PodcasterProfile>(`/api/profiles/${profileId}/bg-music`, { method: "POST", body: fd });
   },
+
+  deleteBgMusic: (profileId: string) =>
+    jsonReq<PodcasterProfile>(`/api/profiles/${profileId}/bg-music`, { method: "DELETE" }),
 
   getTtsVoices: () => jsonReq<TTSVoiceCatalog>("/api/tts/voices"),
   previewTts: (payload: {

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from PIL import ImageFont
 
+from backend.core.fs_utils import atomic_write_text
 from backend.models.job import EditableSubtitleLine, WordTimestamp
 from backend.models.profile import AspectRatio, SubtitleStyleConfig
 
@@ -326,3 +328,358 @@ def generate_ass_from_edited_lines(
     content = header + "\n".join(events) + ("\n" if events else "")
     output_ass_path.write_text(content, encoding="utf-8")
     return output_ass_path
+
+
+def format_srt_time(seconds: float) -> str:
+    """Format seconds into SubRip timestamp `HH:MM:SS,mmm`."""
+    total_ms = max(0, int(round(float(seconds) * 1000.0)))
+    ms = total_ms % 1000
+    total_sec = total_ms // 1000
+    sec = total_sec % 60
+    total_min = total_sec // 60
+    minutes = total_min % 60
+    hours = total_min // 60
+    return f"{hours:02d}:{minutes:02d}:{sec:02d},{ms:03d}"
+
+
+def _wrap_cue_lines(text: str, max_chars_per_line: int = 42, max_lines: int = 2) -> str:
+    """Wrap subtitle cue into 1-2 visually balanced lines comfortable for YouTube reading."""
+    clean = " ".join((text or "").split()).strip()
+    if not clean:
+        return ""
+    if len(clean) <= max_chars_per_line or max_lines <= 1:
+        return clean
+
+    words = clean.split()
+    if len(words) == 1:
+        return clean
+
+    # Balance across 2 lines near midpoint while respecting max_chars_per_line
+    best_split: Optional[int] = None
+    best_score = 10**9
+    for idx in range(1, len(words)):
+        l1 = " ".join(words[:idx])
+        l2 = " ".join(words[idx:])
+        overflow = max(0, len(l1) - max_chars_per_line) + max(0, len(l2) - max_chars_per_line)
+        balance = abs(len(l1) - len(l2))
+        score = overflow * 100 + balance
+        if score < best_score:
+            best_score = score
+            best_split = idx
+
+    if best_split is not None:
+        return " ".join(words[:best_split]) + "\n" + " ".join(words[best_split:])
+    return clean
+
+
+def _build_pre_block_srt_cues(
+    pre_block_text: str,
+    pre_block_duration_sec: float,
+    max_chars_per_line: int = 42,
+    max_lines: int = 2,
+) -> list[tuple[float, float, str]]:
+    """Split optional opening hook/curtain text evenly within [0.0, pre_block_duration_sec]."""
+    clean = " ".join((pre_block_text or "").split()).strip()
+    dur = float(pre_block_duration_sec or 0.0)
+    if not clean or dur <= 0.25:
+        return []
+
+    max_cue_chars = max(24, max_chars_per_line * max_lines)
+    words = clean.split()
+    groups: list[str] = []
+    cur: list[str] = []
+    for w in words:
+        cand = " ".join([*cur, w])
+        if cur and len(cand) > max_cue_chars:
+            groups.append(" ".join(cur))
+            cur = [w]
+        else:
+            cur.append(w)
+    if cur:
+        groups.append(" ".join(cur))
+
+    if not groups:
+        return []
+
+    total_chars = max(1, sum(len(g) for g in groups))
+    cursor = 0.0
+    out: list[tuple[float, float, str]] = []
+    for i, grp in enumerate(groups):
+        frac = len(grp) / total_chars
+        end_t = dur if i == len(groups) - 1 else min(dur, cursor + max(0.35, dur * frac))
+        if end_t > cursor + 0.05:
+            out.append((cursor, end_t, grp))
+        cursor = end_t
+    return out
+
+
+def _write_srt_cues(
+    cues: list[tuple[float, float, str]],
+    output_srt_path: Path,
+    max_chars_per_line: int = 42,
+    max_lines: int = 2,
+) -> Path:
+    """Serialize strictly monotonic non-overlapping SRT cues to UTF-8 file."""
+    output_srt_path.parent.mkdir(parents=True, exist_ok=True)
+    blocks: list[str] = []
+    prev_end_ms = 0
+    idx = 0
+    for raw_s, raw_e, raw_txt in cues:
+        wrapped = _wrap_cue_lines(raw_txt, max_chars_per_line=max_chars_per_line, max_lines=max_lines)
+        if not wrapped:
+            continue
+        s_ms = max(prev_end_ms, int(round(max(0.0, float(raw_s)) * 1000.0)))
+        e_ms = max(s_ms + 250, int(round(max(0.25, float(raw_e)) * 1000.0)))
+        prev_end_ms = e_ms
+        idx += 1
+        blocks.append(f"{idx}\n{format_srt_time(s_ms / 1000.0)} --> {format_srt_time(e_ms / 1000.0)}\n{wrapped}\n")
+
+    content = "\n".join(blocks)
+    atomic_write_text(output_srt_path, content, encoding="utf-8")
+    return output_srt_path
+
+
+def generate_srt_from_words(
+    words: list[WordTimestamp],
+    output_srt_path: Path,
+    max_chars_per_line: int = 42,
+    max_lines: int = 2,
+    max_duration_sec: float = 6.5,
+    time_offset_sec: float = 0.0,
+    pre_block_text: str = "",
+    pre_block_duration_sec: float = 0.0,
+) -> Path:
+    """Generate YouTube-comfortable .srt subtitles (1-2 lines, ~35-42 chars/line) from word timestamps."""
+    offset = max(0.0, float(time_offset_sec or 0.0))
+    cues: list[tuple[float, float, str]] = _build_pre_block_srt_cues(
+        pre_block_text,
+        pre_block_duration_sec,
+        max_chars_per_line=max_chars_per_line,
+        max_lines=max_lines,
+    )
+
+    surviving = [w for w in words if not w.censored and w.word.strip()]
+    max_cue_chars = max(24, max_chars_per_line * max_lines)
+    cur_words: list[WordTimestamp] = []
+
+    def _flush() -> None:
+        if not cur_words:
+            return
+        s_t = max(offset, float(cur_words[0].start) + offset)
+        e_t = max(s_t + 0.25, float(cur_words[-1].end) + offset)
+        txt = " ".join(x.word.strip() for x in cur_words if x.word.strip())
+        if txt:
+            cues.append((s_t, e_t, txt))
+
+    for w in surviving:
+        tok = w.word.strip()
+        if cur_words:
+            gap = float(w.start) - float(cur_words[-1].end)
+            prev_tok = cur_words[-1].word.strip()
+            prev_terminal = prev_tok.endswith((".", "?", "!"))
+            speaker_changed = bool(cur_words[-1].speaker and w.speaker and cur_words[-1].speaker != w.speaker)
+            cur_text = " ".join(x.word.strip() for x in cur_words)
+            cand_len = len(cur_text) + 1 + len(tok)
+            cur_dur = float(w.end) - float(cur_words[0].start)
+            if (
+                prev_terminal
+                or gap >= 0.55
+                or speaker_changed
+                or cand_len > max_cue_chars
+                or cur_dur > max_duration_sec
+            ):
+                _flush()
+                cur_words = []
+        cur_words.append(w)
+
+    _flush()
+    return _write_srt_cues(cues, output_srt_path, max_chars_per_line=max_chars_per_line, max_lines=max_lines)
+
+
+def generate_srt_from_edited_lines(
+    edited_lines: list[EditableSubtitleLine],
+    output_srt_path: Path,
+    max_chars_per_line: int = 42,
+    max_lines: int = 2,
+    max_duration_sec: float = 6.5,
+    time_offset_sec: float = 0.0,
+    pre_block_text: str = "",
+    pre_block_duration_sec: float = 0.0,
+) -> Path:
+    """Generate YouTube-comfortable .srt subtitles from user-edited subtitle lines."""
+    offset = max(0.0, float(time_offset_sec or 0.0))
+    cues: list[tuple[float, float, str]] = _build_pre_block_srt_cues(
+        pre_block_text,
+        pre_block_duration_sec,
+        max_chars_per_line=max_chars_per_line,
+        max_lines=max_lines,
+    )
+
+    max_cue_chars = max(24, max_chars_per_line * max_lines)
+    buf_text = ""
+    buf_start: Optional[float] = None
+    buf_end: Optional[float] = None
+    buf_speaker: Optional[str] = None
+
+    def _flush_buf() -> None:
+        if buf_text.strip() and buf_start is not None and buf_end is not None:
+            cues.append((buf_start, max(buf_start + 0.25, buf_end), buf_text.strip()))
+
+    for ln in edited_lines:
+        txt = " ".join((ln.text or "").split()).strip()
+        if not txt:
+            continue
+        s_t = max(offset, float(ln.start) + offset)
+        e_t = max(s_t + 0.25, float(ln.end) + offset)
+        if buf_start is None:
+            buf_text = txt
+            buf_start = s_t
+            buf_end = e_t
+            buf_speaker = ln.speaker
+            continue
+
+        gap = s_t - float(buf_end or s_t)
+        prev_terminal = buf_text.endswith((".", "?", "!"))
+        speaker_changed = bool(buf_speaker and ln.speaker and buf_speaker != ln.speaker)
+        cand_len = len(buf_text) + 1 + len(txt)
+        cand_dur = e_t - buf_start
+        if prev_terminal or gap >= 0.60 or speaker_changed or cand_len > max_cue_chars or cand_dur > max_duration_sec:
+            _flush_buf()
+            buf_text = txt
+            buf_start = s_t
+            buf_end = e_t
+            buf_speaker = ln.speaker
+        else:
+            buf_text = f"{buf_text} {txt}"
+            buf_end = e_t
+
+    _flush_buf()
+    return _write_srt_cues(cues, output_srt_path, max_chars_per_line=max_chars_per_line, max_lines=max_lines)
+
+
+def _call_proofread_llm(llm: Any, sys_p: str, usr_p: str) -> dict[str, Any]:
+    try:
+        return llm.chat_json("fast", sys_p, usr_p, temperature=0.05, max_tokens=2048, stage="subtitle_proofread")
+    except TypeError:
+        return llm.chat_json("fast", sys_p, usr_p, temperature=0.05, max_tokens=2048)
+
+
+def proofread_words_with_context(
+    words: list[WordTimestamp],
+    llm: Optional[Any],
+    visual_bible: Optional[dict[str, Any]] = None,
+    episode_name: str = "",
+    language: str = "es",
+    episode_glossary: Optional[dict[str, str]] = None,
+) -> tuple[list[WordTimestamp], int]:
+    """Audit and fix Whisper transcription errors using full episode context while preserving exact timestamps."""
+    if not words or llm is None:
+        return words, 0
+
+    api_key = str(getattr(getattr(llm, "settings", None), "openrouter_api_key", "") or "").strip()
+    if not api_key or api_key == "sk-or-test-dummy":
+        return words, 0
+
+    bible = visual_bible or {}
+    topic = str(bible.get("episode_topic") or episode_name or "").strip()
+    era = str(bible.get("era_or_setting") or "").strip()
+    nouns = ", ".join(str(x) for x in (bible.get("proper_nouns") or [])[:20] if x)
+    glossary_str = ", ".join(f"{k}->{v}" for k, v in list((episode_glossary or {}).items())[:25])
+
+    sys_p = (
+        f"Eres corrector ortográfico y contextual de subtítulos profesionales en idioma '{language}'.\n"
+        "Recibes palabras numeradas `[idx] palabra` transcritas automáticamente por Whisper.\n"
+        "Tu ÚNICA misión es detectar y corregir palabras mal transcritas según el contexto del episodio:\n"
+        "- Palabras mal oídas o homófonos imposibles en la frase (ej. 'vaya' vs 'valla', 'echo' vs 'hecho', 'tubo' vs 'tuvo', palabras partidas o deformadas por el audio).\n"
+        "- Nombres propios, marcas, lugares, cifras, modelos técnicos o términos históricos mal transcritos.\n"
+        "- Tildes o mayúsculas evidentes en nombres propios.\n"
+        "REGLAS ESTRICTAS:\n"
+        "- PROHIBIDO reescribir el estilo del hablante, resumir, parafrasear o inventar palabras.\n"
+        "- PROHIBIDO tocar palabras que ya son correctas aunque sean coloquiales.\n"
+        "- Conserva la puntuación final que tuviera la palabra original si aplica.\n"
+        "- Si la transcripción está perfecta, devuelve `{\"fixes\": []}`.\n"
+        'Responde JSON estricto: {"fixes": [{"index": 12, "word": "palabra_corregida"}]}.'
+    )
+
+    replacements: dict[int, str] = {}
+    batch_sz = 200
+    for b_start in range(0, len(words), batch_sz):
+        b_end = min(len(words), b_start + batch_sz)
+        pre_ctx = " ".join(w.word.strip() for w in words[max(0, b_start - 15) : b_start] if w.word.strip())
+        post_ctx = " ".join(w.word.strip() for w in words[b_end : min(len(words), b_end + 15)] if w.word.strip())
+        indexed_tokens = " ".join(
+            f"[{i}] {words[i].word.strip()}"
+            for i in range(b_start, b_end)
+            if words[i].word.strip()
+        )
+        usr_p = (
+            f"Episodio: {episode_name}\n"
+            + (f"Tema: {topic}\n" if topic else "")
+            + (f"Época/entorno: {era}\n" if era else "")
+            + (f"Nombres propios clave: {nouns}\n" if nouns else "")
+            + (f"Glosario: {glossary_str}\n" if glossary_str else "")
+            + (f"\nContexto previo: {pre_ctx}\n" if pre_ctx else "")
+            + f"\nPALABRAS DEL LOTE ({b_start}..{b_end - 1}):\n{indexed_tokens}\n"
+            + (f"\nContexto siguiente: {post_ctx}" if post_ctx else "")
+        )
+        try:
+            resp = _call_proofread_llm(llm, sys_p, usr_p)
+        except Exception:
+            continue
+        raw_fixes = resp.get("fixes") or resp.get("corrections") or []
+        if not isinstance(raw_fixes, list):
+            continue
+        for item in raw_fixes:
+            if not isinstance(item, dict):
+                continue
+            try:
+                idx = int(item.get("index"))
+            except Exception:
+                continue
+            if not (b_start <= idx < b_end):
+                continue
+            new_w = re.sub(r"\s+", " ", str(item.get("word") or "").strip())
+            if not new_w:
+                continue
+            parts = new_w.split(" ")
+            if len(parts) > 3:
+                continue
+            if new_w != words[idx].word.strip():
+                replacements[idx] = new_w
+
+    if not replacements:
+        return words, 0
+
+    out: list[WordTimestamp] = []
+    fixes_applied = 0
+    for idx, w in enumerate(words):
+        rep = replacements.get(idx)
+        if rep is None:
+            out.append(w)
+            continue
+        fixes_applied += 1
+        parts = rep.split(" ")
+        if len(parts) == 1:
+            out.append(w.model_copy(update={"word": parts[0]}))
+        else:
+            s_t = float(w.start)
+            e_t = max(s_t + 0.04, float(w.end))
+            dur = e_t - s_t
+            total_c = max(1, sum(len(p) for p in parts))
+            cursor = s_t
+            for p_i, p_tok in enumerate(parts):
+                frac = len(p_tok) / total_c
+                p_end = e_t if p_i == len(parts) - 1 else min(e_t, cursor + dur * frac)
+                out.append(
+                    WordTimestamp(
+                        word=p_tok,
+                        start=round(cursor, 3),
+                        end=round(max(cursor + 0.02, p_end), 3),
+                        probability=w.probability,
+                        censored=w.censored,
+                        speaker=w.speaker,
+                    )
+                )
+                cursor = p_end
+
+    return out, fixes_applied

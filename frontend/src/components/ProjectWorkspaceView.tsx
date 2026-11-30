@@ -17,6 +17,7 @@ import {
   FolderSync,
   ImagePlus,
   Mic2,
+  Music,
   Play,
   RotateCcw,
   Search,
@@ -47,6 +48,7 @@ import {
   type IntroCurtainMode,
   type IntroCurtainPresentation,
   type JobState,
+  type MusicTrackItem,
   type PerformanceMode,
   type PodcasterProfile,
   type ProjectWatcherStatus,
@@ -79,6 +81,7 @@ interface ProjectWorkspaceViewProps {
 
 function imageSourceLabel(mode: ImageSourceMode | undefined): string {
   if (mode === "my_folder") return "Mi carpeta de fotos";
+  if (mode === "mixed") return "Mixta (Carpeta + Ambiente)";
   if (mode === "manual") return "Manual (Bandeja de revisión)";
   return "Stock automático";
 }
@@ -153,6 +156,13 @@ export function ProjectWorkspaceView({
   const [introModeOverride, setIntroModeOverride] = useState<"inherit" | IntroCurtainMode>("inherit");
   const [introPresOverride, setIntroPresOverride] = useState<"inherit" | IntroCurtainPresentation>("inherit");
   const [ovSubtitlesEnabled, setOvSubtitlesEnabled] = useState<boolean>(profile.subtitles?.enabled !== false);
+  const [ovBgMusicEnabled, setOvBgMusicEnabled] = useState<boolean>(
+    Boolean(profile.audio?.bg_music_enabled ?? Boolean(profile.audio?.bg_music_filename)),
+  );
+  const [bgMusicChoice, setBgMusicChoice] = useState<"default" | "preset" | "custom">("default");
+  const [bgMusicTrackId, setBgMusicTrackId] = useState<string>(profile.audio?.bg_music_track_id || "doc_deep_haze");
+  const [bgMusicCustomFile, setBgMusicCustomFile] = useState<File | null>(null);
+  const [musicLibrary, setMusicLibrary] = useState<MusicTrackItem[]>([]);
   const [burningVideoUrl, setBurningVideoUrl] = useState<string | null>(null);
 
   // "Mis imágenes" tab state
@@ -180,6 +190,7 @@ export function ProjectWorkspaceView({
 
   const audioInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const bgMusicInputRef = useRef<HTMLInputElement>(null);
   const videoDlgRef = useRef<HTMLDialogElement>(null);
 
   const resetOverridesToProfile = () => {
@@ -201,17 +212,22 @@ export function ProjectWorkspaceView({
     setIntroModeOverride("inherit");
     setIntroPresOverride("inherit");
     setOvSubtitlesEnabled(profile.subtitles?.enabled !== false);
+    setOvBgMusicEnabled(Boolean(profile.audio?.bg_music_enabled ?? Boolean(profile.audio?.bg_music_filename)));
+    setBgMusicChoice("default");
+    setBgMusicTrackId(profile.audio?.bg_music_track_id || "doc_deep_haze");
+    setBgMusicCustomFile(null);
   };
 
   useEffect(() => {
     resetOverridesToProfile();
+    api.listMusicLibrary(profile.id).then(setMusicLibrary).catch(() => {});
     setWatchDirInput(watcher?.watch_dir || profile.watch_folder || `input/${profile.id}`);
     setWatchProcessedInput(profile.watch_processed_folder || "");
     setAutoWatchOnFolder(Boolean(watcher?.running));
     setPhotosFolderDraft(profile.photos_folder_path || "");
     setOpenEpisodeFolder(null);
     setOverrideOpen(false);
-  }, [profile.id, profile.project_type, profile.image_source_mode, profile.render_policy, profile.photos_folder_path, watcher?.watch_dir]);
+  }, [profile.id, profile.project_type, profile.image_source_mode, profile.render_policy, profile.photos_folder_path, profile.audio?.bg_music_enabled, profile.audio?.bg_music_track_id, profile.audio?.bg_music_filename, watcher?.watch_dir]);
 
   const projectJobs = useMemo(
     () => jobs.filter((j) => j.profile_id === profile.id),
@@ -310,6 +326,9 @@ export function ProjectWorkspaceView({
           ? executionMode
           : "auto";
   const effPauseBeforeRender = effRenderPolicy === "pause_for_review" || effExecMode === "review_before_render";
+  const effBgMusicEnabled = overrideOpen
+    ? ovBgMusicEnabled
+    : Boolean(profile.audio?.bg_music_enabled ?? Boolean(profile.audio?.bg_music_filename));
 
   const handleUploadSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -324,7 +343,7 @@ export function ProjectWorkspaceView({
       const fd = new FormData();
       fd.append("profile_id", profile.id);
       fd.append("image_source_mode", effImgSource);
-      if (effImgSource === "my_folder") {
+      if (effImgSource === "my_folder" || effImgSource === "mixed") {
         fd.append("photos_folder_path", (overrideOpen ? ovPhotosFolder : profile.photos_folder_path || "").trim());
       }
       fd.append("render_policy", effRenderPolicy);
@@ -348,6 +367,18 @@ export function ProjectWorkspaceView({
       fd.append("pause_before_render", String(effPauseBeforeRender));
       fd.append("auto_mode", String(!effPauseBeforeRender && effExecMode === "auto"));
       fd.append("subtitles_enabled", String(overrideOpen ? ovSubtitlesEnabled : profile.subtitles?.enabled !== false));
+      fd.append("bg_music_enabled", String(effBgMusicEnabled));
+      if (!effBgMusicEnabled) {
+        fd.append("bg_music_mode", "none");
+      } else if (bgMusicChoice === "custom" && bgMusicCustomFile) {
+        fd.append("bg_music_mode", "custom");
+        fd.append("bg_music_file", bgMusicCustomFile);
+      } else if (bgMusicChoice === "preset") {
+        fd.append("bg_music_mode", "preset");
+        fd.append("bg_music_track_id", bgMusicTrackId);
+      } else {
+        fd.append("bg_music_mode", "default");
+      }
       fd.append("content_focus_preset", overrideOpen ? focusPreset : profile.content_focus_preset || "auto_default");
       fd.append("user_focus_prompt", (overrideOpen ? userFocusPrompt : profile.user_focus_prompt || "").trim());
       fd.append("focus_strictness", overrideOpen ? focusStrictness : profile.focus_strictness || "prefer");
@@ -415,7 +446,12 @@ export function ProjectWorkspaceView({
           folder_path: dir,
           performance_mode: overrideOpen ? performanceMode : "balanced",
           image_source_mode: effImgSource,
-          photos_folder_path: effImgSource === "my_folder" ? (overrideOpen ? ovPhotosFolder : profile.photos_folder_path) : null,
+          photos_folder_path:
+            effImgSource === "my_folder" || effImgSource === "mixed"
+              ? overrideOpen
+                ? ovPhotosFolder
+                : profile.photos_folder_path
+              : null,
           render_policy: effRenderPolicy,
           content_aspect_mode: isContentCreation ? (overrideOpen ? ovAspectMode : profile.content_aspect_mode) : null,
           execution_mode: effExecMode,
@@ -428,6 +464,9 @@ export function ProjectWorkspaceView({
           content_focus_preset: overrideOpen ? focusPreset : profile.content_focus_preset,
           focus_strictness: overrideOpen ? focusStrictness : profile.focus_strictness,
           subtitles_enabled: overrideOpen ? ovSubtitlesEnabled : profile.subtitles?.enabled !== false,
+          bg_music_enabled: effBgMusicEnabled,
+          bg_music_mode: !effBgMusicEnabled ? "none" : bgMusicChoice === "preset" ? "preset" : "default",
+          bg_music_track_id: bgMusicChoice === "preset" ? bgMusicTrackId : undefined,
         });
         onJobsCreated(res.jobs);
         onAnnounce(`${res.count} audios de la carpeta añadidos en orden a la cola.`);
@@ -792,6 +831,14 @@ export function ProjectWorkspaceView({
                                 >
                                   <Download className="h-3 w-3" aria-hidden="true" /> MP4
                                 </a>
+                                {item.srt_url && (
+                                  <a
+                                    href={item.srt_url}
+                                    className="studio-btn-secondary inline-flex items-center gap-1 px-2 py-1"
+                                  >
+                                    <Download className="h-3 w-3" aria-hidden="true" /> .SRT
+                                  </a>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -1138,6 +1185,125 @@ export function ProjectWorkspaceView({
                 </div>
               )}
 
+              {/* Optional Background Music selector / per-video uploader below audio upload */}
+              {effBgMusicEnabled && (
+                <div className="studio-card-subtle space-y-3 border p-4 text-xs" style={{ borderColor: "var(--border-subtle)" }}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-bold" style={{ color: "var(--ink-primary)" }}>
+                      <Music className="h-4 w-4" style={{ color: "var(--accent)" }} />
+                      Música de fondo para este vídeo
+                    </div>
+                    <span className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                      Volumen proyecto: {profile.audio?.bg_music_volume_db ?? -24} dB · Auto-ducking
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBgMusicChoice("default");
+                        setBgMusicCustomFile(null);
+                      }}
+                      className={`px-3 py-2 text-left text-xs font-semibold ${
+                        bgMusicChoice === "default" ? "studio-btn-primary" : "studio-btn-secondary"
+                      }`}
+                    >
+                      Usar por defecto
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBgMusicChoice("preset");
+                        setBgMusicCustomFile(null);
+                      }}
+                      className={`px-3 py-2 text-left text-xs font-semibold ${
+                        bgMusicChoice === "preset" ? "studio-btn-primary" : "studio-btn-secondary"
+                      }`}
+                    >
+                      Elegir del pack (5 pistas)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => bgMusicInputRef.current?.click()}
+                      className={`px-3 py-2 text-left text-xs font-semibold ${
+                        bgMusicChoice === "custom" ? "studio-btn-primary" : "studio-btn-secondary"
+                      }`}
+                    >
+                      Subir música propia
+                    </button>
+                    <input
+                      ref={bgMusicInputRef}
+                      type="file"
+                      accept=".mp3,.wav,.m4a,.ogg,.flac,.aac"
+                      className="sr-only"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0] || null;
+                        if (f) {
+                          setBgMusicCustomFile(f);
+                          setBgMusicChoice("custom");
+                        }
+                        e.target.value = "";
+                      }}
+                    />
+                  </div>
+
+                  {bgMusicChoice === "default" && (
+                    <div className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                      Se usará la música configurada en el proyecto:{" "}
+                      <strong style={{ color: "var(--ink-primary)" }}>
+                        {profile.audio?.bg_music_filename ||
+                          musicLibrary.find((t) => t.id === (profile.audio?.bg_music_track_id || "doc_deep_haze"))?.title ||
+                          "Documental Cinematográfico (Deep Haze)"}
+                      </strong>
+                    </div>
+                  )}
+
+                  {bgMusicChoice === "preset" && (
+                    <div className="space-y-2">
+                      <select
+                        value={bgMusicTrackId}
+                        onChange={(e) => setBgMusicTrackId(e.target.value)}
+                        className="studio-input w-full px-2.5 py-1.5 text-xs"
+                      >
+                        {musicLibrary
+                          .filter((t) => t.scope === "bundled")
+                          .map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.title} — {t.mood}
+                            </option>
+                          ))}
+                      </select>
+                      {(() => {
+                        const tr = musicLibrary.find((t) => t.id === bgMusicTrackId);
+                        return tr?.preview_url ? (
+                          <audio controls preload="none" src={tr.preview_url} className="h-8 w-full" />
+                        ) : null;
+                      })()}
+                    </div>
+                  )}
+
+                  {bgMusicChoice === "custom" && (
+                    <div className="flex items-center justify-between gap-2 rounded border px-3 py-2" style={{ borderColor: "var(--border-subtle)" }}>
+                      <span className="truncate font-medium" style={{ color: "var(--ink-primary)" }}>
+                        {bgMusicCustomFile ? bgMusicCustomFile.name : "Ningún archivo seleccionado"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBgMusicCustomFile(null);
+                          setBgMusicChoice("default");
+                        }}
+                        className="text-[11px] font-semibold hover:underline"
+                        style={{ color: "var(--danger)" }}
+                      >
+                        Usar por defecto
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {uploading && (
                 <div>
                   <div className="flex justify-between text-xs font-medium tabular-nums">
@@ -1219,8 +1385,20 @@ export function ProjectWorkspaceView({
                     <dt style={{ color: "var(--ink-secondary)" }}>Subtítulos</dt>
                     <dd className="font-semibold" style={{ color: "var(--ink-primary)" }}>
                       {(overrideOpen ? ovSubtitlesEnabled : profile.subtitles?.enabled !== false)
-                        ? "Con subtítulos"
-                        : "Sin subtítulos"}
+                        ? "Con subtítulos (+ .SRT)"
+                        : "Sin quemar (+ .SRT)"}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt style={{ color: "var(--ink-secondary)" }}>Música de fondo</dt>
+                    <dd className="font-semibold" style={{ color: "var(--ink-primary)" }}>
+                      {effBgMusicEnabled
+                        ? bgMusicChoice === "custom" && bgMusicCustomFile
+                          ? `Propia (${bgMusicCustomFile.name})`
+                          : bgMusicChoice === "preset"
+                            ? musicLibrary.find((t) => t.id === bgMusicTrackId)?.title || "Pista seleccionada"
+                            : "Activa (por defecto)"
+                        : "Desactivada"}
                     </dd>
                   </div>
                   <div className="flex justify-between gap-2">
@@ -1336,9 +1514,10 @@ export function ProjectWorkspaceView({
                       >
                         <option value="stock_auto">Stock automático</option>
                         <option value="my_folder">Mi carpeta de fotos</option>
+                        <option value="mixed">Mixta (Carpeta + Ambiente)</option>
                         <option value="manual">Manual (Bandeja de revisión)</option>
                       </select>
-                      {ovImageSource === "my_folder" && (
+                      {(ovImageSource === "my_folder" || ovImageSource === "mixed") && (
                         <div className="mt-1.5 flex gap-1.5">
                           <input
                             type="text"
@@ -1384,6 +1563,18 @@ export function ProjectWorkspaceView({
                         type="checkbox"
                         checked={ovSubtitlesEnabled}
                         onChange={(e) => setOvSubtitlesEnabled(e.target.checked)}
+                        className="h-4 w-4"
+                      />
+                    </label>
+
+                    <label className="studio-card-subtle flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs">
+                      <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
+                        Incluir música de fondo
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={ovBgMusicEnabled}
+                        onChange={(e) => setOvBgMusicEnabled(e.target.checked)}
                         className="h-4 w-4"
                       />
                     </label>
@@ -1508,7 +1699,7 @@ export function ProjectWorkspaceView({
                     Carpeta local de fotos del proyecto
                   </div>
                   <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                    Usada automáticamente cuando el origen de imágenes es «Mi carpeta de fotos».
+                    Usada automáticamente cuando el origen de imágenes es «Mi carpeta de fotos» o «Mixta».
                   </p>
                 </div>
               </div>
@@ -1814,12 +2005,22 @@ export function ProjectWorkspaceView({
                         ? "Añadir subtítulos a este vídeo"
                         : "Vídeo ya con subtítulos"}
                   </button>
-                  <a
-                    href={`${selectedVideo.video_url.split("?")[0]}?download=1`}
-                    className="studio-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
-                  >
-                    <Download className="h-3.5 w-3.5" /> Descargar MP4
-                  </a>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {selectedVideo.srt_url && (
+                      <a
+                        href={selectedVideo.srt_url}
+                        className="studio-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                      >
+                        <Download className="h-3.5 w-3.5" /> Descargar .SRT
+                      </a>
+                    )}
+                    <a
+                      href={`${selectedVideo.video_url.split("?")[0]}?download=1`}
+                      className="studio-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                    >
+                      <Download className="h-3.5 w-3.5" /> Descargar MP4
+                    </a>
+                  </div>
                 </div>
               </div>
               <div className="space-y-4 text-xs lg:col-span-6">

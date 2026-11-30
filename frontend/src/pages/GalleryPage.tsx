@@ -285,8 +285,16 @@ export function GalleryPage({ onAnnounce }: GalleryPageProps) {
                       href={`${item.video_url}?download=1`}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                     >
-                      <Download className="h-3.5 w-3.5" aria-hidden="true" /> Descargar
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" /> MP4
                     </a>
+                    {item.srt_url && (
+                      <a
+                        href={item.srt_url}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" /> .SRT
+                      </a>
+                    )}
                     <button
                       type="button"
                       onClick={() => openPlayer(item)}
@@ -331,7 +339,7 @@ export function GalleryPage({ onAnnounce }: GalleryPageProps) {
             </div>
 
             <div className="grid flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 lg:grid-cols-12">
-              <div className="flex flex-col items-center justify-center rounded-xl bg-slate-950 p-3 lg:col-span-6">
+              <div className="flex flex-col items-center justify-center gap-3 rounded-xl bg-slate-950 p-3 lg:col-span-6">
                 <video
                   key={selectedItem.video_url}
                   controls
@@ -341,8 +349,24 @@ export function GalleryPage({ onAnnounce }: GalleryPageProps) {
                   poster={selectedItem.thumbnail_url || undefined}
                   preload="metadata"
                   src={selectedItem.video_url}
-                  className="max-h-[65vh] w-auto rounded-lg"
+                  className="max-h-[60vh] w-auto rounded-lg"
                 />
+                <div className="flex w-full flex-wrap items-center justify-end gap-2">
+                  {selectedItem.srt_url && (
+                    <a
+                      href={selectedItem.srt_url}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-100 hover:bg-slate-800"
+                    >
+                      <Download className="h-3.5 w-3.5" /> Descargar .SRT
+                    </a>
+                  )}
+                  <a
+                    href={`${selectedItem.video_url.split("?")[0]}?download=1`}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                  >
+                    <Download className="h-3.5 w-3.5" /> Descargar MP4
+                  </a>
+                </div>
               </div>
 
               <div className="space-y-4 text-sm lg:col-span-6">

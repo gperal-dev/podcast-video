@@ -1,0 +1,66 @@
+{
+  "updated_at": "2026-11-30T20:31:37.279237+00:00",
+  "default_track_id": "doc_deep_haze",
+  "tracks": [
+    {
+      "id": "doc_deep_haze",
+      "filename": "deep_haze.mp3",
+      "title": "Documental Cinematográfico (Deep Haze)",
+      "mood": "Historia / Documental oscuro",
+      "description": "Atmósfera profunda y envolvente ideal para documentales, historia y narración seria.",
+      "url": "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Deep%20Haze.mp3",
+      "author": "Kevin MacLeod (incompetech.com)",
+      "license": "Creative Commons: By Attribution 4.0 (CC BY 4.0)",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "attribution": "\"Deep Haze\" Kevin MacLeod (incompetech.com) — Licensed under Creative Commons: By Attribution 4.0 License http://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "id": "mystery_comfortable",
+      "filename": "comfortable_mystery_2.mp3",
+      "title": "Misterio e Investigación (Comfortable Mystery 2)",
+      "mood": "Misterio / Tensión sutil",
+      "description": "Piano eléctrico investigativo y suspense contenido para enigmas y análisis.",
+      "url": "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Comfortable%20Mystery%202.mp3",
+      "author": "Kevin MacLeod (incompetech.com)",
+      "license": "Creative Commons: By Attribution 4.0 (CC BY 4.0)",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "attribution": "\"Comfortable Mystery 2\" Kevin MacLeod (incompetech.com) — Licensed under Creative Commons: By Attribution 4.0 License http://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "id": "modern_inspired",
+      "filename": "inspired.mp3",
+      "title": "Divulgación Moderna (Inspired)",
+      "mood": "Ciencia / Tecnología / Dinámico",
+      "description": "Base limpia y moderna para divulgación, tecnología, economía y ensayos.",
+      "url": "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Inspired.mp3",
+      "author": "Kevin MacLeod (incompetech.com)",
+      "license": "Creative Commons: By Attribution 4.0 (CC BY 4.0)",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "attribution": "\"Inspired\" Kevin MacLeod (incompetech.com) — Licensed under Creative Commons: By Attribution 4.0 License http://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "id": "podcast_clean_soul",
+      "filename": "clean_soul.mp3",
+      "title": "Narración Cálida (Clean Soul)",
+      "mood": "Podcast / Biografía / Calmado",
+      "description": "Base cálida y cercana ideal para entrevistas, biografías y relatos personales.",
+      "url": "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Clean%20Soul.mp3",
+      "author": "Kevin MacLeod (incompetech.com)",
+      "license": "Creative Commons: By Attribution 4.0 (CC BY 4.0)",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "attribution": "\"Clean Soul\" Kevin MacLeod (incompetech.com) — Licensed under Creative Commons: By Attribution 4.0 License http://creativecommons.org/licenses/by/4.0/"
+    },
+    {
+      "id": "ambient_mesmerize",
+      "filename": "mesmerize.mp3",
+      "title": "Atmosférico Profundo (Mesmerize)",
+      "mood": "Espacio / Reflexión / Ambient",
+      "description": "Textura ambiental amplia y contemplativa para ciencia espacial y temas reflexivos.",
+      "url": "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Mesmerize.mp3",
+      "author": "Kevin MacLeod (incompetech.com)",
+      "license": "Creative Commons: By Attribution 4.0 (CC BY 4.0)",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "attribution": "\"Mesmerize\" Kevin MacLeod (incompetech.com) — Licensed under Creative Commons: By Attribution 4.0 License http://creativecommons.org/licenses/by/4.0/"
+    }
+  ]
+}
