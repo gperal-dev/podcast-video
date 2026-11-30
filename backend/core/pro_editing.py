@@ -21,10 +21,10 @@ PRO_STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "label": "Documental Cinematográfico",
         "grain_strength": 4,
         "vignette": True,
-        "framed_ratio_cap": 0.35,
+        "framed_ratio_cap": 0.15,
         "allow_dual": True,
         "allow_callouts": True,
-        "callout_cooldown_sec": 20.0,
+        "callout_cooldown_sec": 28.0,
         "slow_transition": "dissolve",
         "medium_transition": "fade",
         "section_transition": "fadeblack",
@@ -35,10 +35,10 @@ PRO_STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "label": "Editorial Moderno",
         "grain_strength": 2,
         "vignette": False,
-        "framed_ratio_cap": 0.45,
+        "framed_ratio_cap": 0.22,
         "allow_dual": True,
         "allow_callouts": True,
-        "callout_cooldown_sec": 16.0,
+        "callout_cooldown_sec": 22.0,
         "slow_transition": "fade",
         "medium_transition": "smoothleft",
         "section_transition": "smoothleft",
@@ -49,10 +49,10 @@ PRO_STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "label": "Retención Dinámica",
         "grain_strength": 2,
         "vignette": False,
-        "framed_ratio_cap": 0.30,
+        "framed_ratio_cap": 0.18,
         "allow_dual": True,
         "allow_callouts": True,
-        "callout_cooldown_sec": 12.0,
+        "callout_cooldown_sec": 16.0,
         "slow_transition": "fade",
         "medium_transition": "wipeleft",
         "section_transition": "smoothleft",
@@ -63,10 +63,10 @@ PRO_STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "label": "Minimalista Limpio",
         "grain_strength": 0,
         "vignette": False,
-        "framed_ratio_cap": 0.15,
+        "framed_ratio_cap": 0.10,
         "allow_dual": False,
         "allow_callouts": False,
-        "callout_cooldown_sec": 30.0,
+        "callout_cooldown_sec": 32.0,
         "slow_transition": "fade",
         "medium_transition": "fade",
         "section_transition": "fade",
@@ -76,14 +76,19 @@ PRO_STYLE_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 _CONTRAST_CUE_RE = re.compile(
-    r"\b(vs\.?|contra|frente\s+a|mientras\s+que|a\s+diferencia\s+de|comparado|en\s+cambio|sin\s+embargo)\b",
+    r"\b(vs\.?|contra|frente\s+a|mientras\s+que|a\s+diferencia\s+de|comparado|en\s+cambio)\b",
     re.IGNORECASE,
 )
 
 _SPEC_UNIT_RE = re.compile(
-    r"\b(?:(mach)\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*(%|km/h|km|m|cm|kg|tn|t|mw|gw|ms|años?|millones|mil|veces))\b",
+    r"\b(?:"
+    r"(mach)\s*(\d+(?:[.,]\d+)?)|"
+    r"(\d+(?:[.,]\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?)\s*(%|km/h|kil[oó]metros?|metros?|km|cm|kg|tn|mw|gw|unidades?|millones(?:\s+de\s+(?:d[oó]lares|euros))?|mil\s+unidades|veces)"
+    r")(?:\b|(?=%))",
     re.IGNORECASE,
 )
+
+_DURATION_YEAR_UNIT_RE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*(años?)\b", re.IGNORECASE)
 
 _YEAR_RE = re.compile(r"\b(1[89]\d{2}|20[0-3]\d)\b")
 
@@ -129,7 +134,7 @@ def resolve_pro_editing_style(
     tone_blob = str(getattr(profile.visual, "visual_tone", "") or "").lower()
     full_blob = f"{content_blob} {tone_blob}"
 
-    if any(k in full_blob for k in ("humor", "comedia", "viral", "rápid", "rapido", "dinámic", "dinamic", "short")):
+    if any(k in content_blob for k in ("humor", "comedia", "viral")):
         return {**PRO_STYLE_PRESETS["dynamic_retention"], "id": "dynamic_retention"}
 
     if bool(bible.get("prefer_historical_archive")) or any(
@@ -143,6 +148,9 @@ def resolve_pro_editing_style(
         for k in ("tecnolog", "negoci", "educa", "divulg", "productiv", "ciencia", "análisis", "analisis", "finanz", "tutorial", "empresa")
     ):
         return {**PRO_STYLE_PRESETS["modern_editorial"], "id": "modern_editorial"}
+
+    if any(k in full_blob for k in ("dinámic", "dinamic", "rápid", "rapido", "short")):
+        return {**PRO_STYLE_PRESETS["dynamic_retention"], "id": "dynamic_retention"}
 
     if any(k in tone_blob for k in ("oscuro", "documental", "histori", "cine")):
         return {**PRO_STYLE_PRESETS["documentary_cinematic"], "id": "documentary_cinematic"}
@@ -283,11 +291,11 @@ def _extract_verified_end_callout(
     m_spec = _SPEC_UNIT_RE.search(txt)
     if m_spec:
         val = " ".join(m_spec.group(0).split())
-        if len(val) <= 22 and val.lower() in txt.lower():
+        if len(val) <= 24 and val.lower() in txt.lower():
             low_u = val.lower()
             label = ""
             for ent in clean_ents:
-                if ent.lower() != low_u and low_u not in ent.lower() and ent.lower() not in low_u:
+                if ent.lower() != low_u and low_u not in ent.lower() and ent.lower() not in low_u and not re.match(r"^\d", ent):
                     label = ent[:24]
                     break
             if not label:
@@ -295,11 +303,15 @@ def _extract_verified_end_callout(
                     label = "VELOCIDAD"
                 elif "%" in low_u:
                     label = "PORCENTAJE"
-                elif "km" in low_u or low_u.endswith(" m"):
+                elif "kilómetro" in low_u or "kilometro" in low_u or "km" in low_u or low_u.endswith(" m"):
                     label = "ALCANCE"
+                elif "millones" in low_u or "dólares" in low_u or "euros" in low_u:
+                    label = "INVERSIÓN"
+                elif "unidades" in low_u:
+                    label = "PRODUCCIÓN"
                 else:
                     label = "DATO CLAVE"
-            return label[:24], val[:22]
+            return label[:24], val[:24]
 
     m_year = _YEAR_RE.search(txt)
     if m_year:
@@ -307,10 +319,16 @@ def _extract_verified_end_callout(
         if year_val in txt:
             label = ""
             for ent in clean_ents:
-                if ent != year_val and not _YEAR_RE.fullmatch(ent):
+                if ent != year_val and not _YEAR_RE.fullmatch(ent) and not re.match(r"^\d", ent):
                     label = ent[:24]
                     break
             return (label or "AÑO CLAVE")[:24], year_val
+
+    m_dur = _DURATION_YEAR_UNIT_RE.search(txt)
+    if m_dur:
+        val = " ".join(m_dur.group(0).split())
+        if len(val) <= 22 and val.lower() in txt.lower():
+            return "DURACIÓN", val
 
     return "", ""
 
@@ -336,6 +354,34 @@ def _image_aspect_mismatch(img_path: Path, target_aspect: float) -> bool:
         return False
 
 
+def _subject_stem_tokens(img_path: Path) -> set[str]:
+    """Extract normalized non-trailing-variant tokens from an image filename to reject duplicate-subject diptychs."""
+    stem = re.sub(r"(?:[\s_-]+\d+)+$", "", img_path.stem.lower()).strip()
+    raw_toks = re.findall(r"[a-záéíóúñ0-9]+(?:-[a-záéíóúñ0-9]+)?", stem)
+    ignored = {"img", "foto", "photo", "imagen", "png", "jpg", "jpeg", "jfif", "webp", "map", "mapa", "final"}
+    out: set[str] = set()
+    for t in raw_toks:
+        if t.isdigit() or t in ignored or len(t) <= 1:
+            continue
+        out.add(t)
+    return out
+
+
+def _are_same_subject_pair(path_a: Path, path_b: Path) -> bool:
+    if path_a.resolve() == path_b.resolve():
+        return True
+    base_a = re.sub(r"(?:[\s_-]+\d+)+$", "", path_a.stem.lower()).strip()
+    base_b = re.sub(r"(?:[\s_-]+\d+)+$", "", path_b.stem.lower()).strip()
+    if base_a and base_a == base_b:
+        return True
+    ta = _subject_stem_tokens(path_a)
+    tb = _subject_stem_tokens(path_b)
+    if not ta or not tb:
+        return False
+    shared = len(ta & tb)
+    return (shared / max(1, min(len(ta), len(tb)))) >= 0.5
+
+
 def plan_pro_storyboard_enhancements(
     *,
     storyboard: StoryboardPlan,
@@ -357,19 +403,21 @@ def plan_pro_storyboard_enhancements(
     allow_callouts = bool(getattr(profile.visual, "enable_end_phrase_callouts", True)) and bool(
         style_cfg.get("allow_callouts", True)
     )
-    framed_cap_count = max(0, int(round(len(shots) * float(style_cfg.get("framed_ratio_cap", 0.35)))))
-    dual_cap_count = max(1, len(shots) // 5) if len(shots) >= 3 else (1 if len(shots) >= 2 else 0)
-    cooldown_sec = max(12.0, float(style_cfg.get("callout_cooldown_sec", 16.0)))
-    max_callouts = max(1, int((max(15.0, float(storyboard.duration or 60.0)) / 60.0) * 4))
+    framed_cap_count = max(0, int(round(len(shots) * float(style_cfg.get("framed_ratio_cap", 0.18)))))
+    dual_cap_count = max(1, min(8, len(shots) // 12)) if len(shots) >= 12 else (1 if len(shots) >= 2 else 0)
+    base_cd = max(14.0, float(style_cfg.get("callout_cooldown_sec", 22.0)))
+    cooldown_sec = base_cd if float(storyboard.duration or 60.0) >= 120.0 else min(base_cd, 18.0)
+    max_callouts = max(1, min(18, int((max(20.0, float(storyboard.duration or 60.0)) / 60.0) * 1.5)))
 
-    # 1) Dual compositions on comparison/multi-entity shots with two distinct image assets
+    # 1) Dual compositions ONLY on real comparisons with two genuinely distinct visual subjects
     still_paths: list[Optional[Path]] = [_is_valid_still_image(sh.local_media_path) for sh in shots]
     if allow_dual and dual_cap_count > 0:
         last_dual_idx = -99
+        search_offsets = (-2, 2, -3, 3, -4, 4) if len(shots) >= 4 else (1, -1, 2, -2)
         for idx, sh in enumerate(shots):
             if stats["split_dual"] >= dual_cap_count:
                 break
-            if idx - last_dual_idx <= 1:
+            if idx - last_dual_idx <= 2:
                 continue
             if sh.source_type in ("title_card", "quote_card", "manual_empty"):
                 continue
@@ -384,17 +432,23 @@ def plan_pro_storyboard_enhancements(
             ]
             is_cmp = (
                 sh.beat_intent == "comparison"
-                or len(non_num_ents) >= 2
                 or bool(_CONTRAST_CUE_RE.search(spoken))
+                or (len(non_num_ents) >= 2 and any(k in spoken.lower() for k in ("frente", "contra", "entre ", "compar")))
             )
             if not is_cmp:
                 continue
 
             partner_idx: Optional[int] = None
-            for offset in (1, -1, 2, -2, 3, -3):
+            for offset in search_offsets:
                 j = idx + offset
                 if 0 <= j < len(shots) and still_paths[j] is not None:
-                    if still_paths[j].resolve() != p_primary.resolve():
+                    if not _are_same_subject_pair(p_primary, still_paths[j]):
+                        partner_idx = j
+                        break
+            if partner_idx is None and len(shots) < 4:
+                for offset in (1, -1):
+                    j = idx + offset
+                    if 0 <= j < len(shots) and still_paths[j] is not None and still_paths[j].resolve() != p_primary.resolve():
                         partner_idx = j
                         break
             if partner_idx is None:
@@ -402,14 +456,24 @@ def plan_pro_storyboard_enhancements(
 
             sh.composition_layout = "split_dual"
             sh.secondary_media_path = str(still_paths[partner_idx])
-            ents = [str(e).strip()[:18] for e in (sh.key_entities or []) if str(e).strip()]
-            partner_ents = [str(e).strip()[:18] for e in (shots[partner_idx].key_entities or []) if str(e).strip()]
-            sh.primary_label = ents[0] if ents else sh.primary_label
-            sh.secondary_label = ents[1] if len(ents) >= 2 else (partner_ents[0] if partner_ents else sh.secondary_label)
+            ents = [str(e).strip()[:18] for e in non_num_ents if str(e).strip()]
+            partner_ents = [
+                str(e).strip()[:18]
+                for e in (shots[partner_idx].key_entities or [])
+                if str(e).strip() and not re.match(r"^\d", str(e).strip())
+            ]
+            lbl_a = ents[0] if ents else ""
+            lbl_b = (ents[1] if len(ents) >= 2 else (partner_ents[0] if partner_ents else ""))
+            if lbl_a and lbl_b and lbl_a.lower() != lbl_b.lower():
+                sh.primary_label = lbl_a
+                sh.secondary_label = lbl_b
+            else:
+                sh.primary_label = ""
+                sh.secondary_label = ""
             stats["split_dual"] += 1
             last_dual_idx = idx
 
-    # 2) Framed over living backdrop on aspect-mismatched stills & curated editorial beats
+    # 2) Framed over living backdrop ONLY on genuine aspect mismatches or rare editorial breathing shots
     if allow_living:
         consec_framed = 0
         for idx, sh in enumerate(shots):
@@ -423,19 +487,19 @@ def plan_pro_storyboard_enhancements(
 
             mismatch = _image_aspect_mismatch(p_primary, target_ar)
             should_frame = mismatch or (
-                consec_framed < 2
+                consec_framed == 0
                 and stats["framed_backdrop"] < framed_cap_count
-                and sh.beat_intent in ("entity_reveal", "data_point", "reflection")
-                and (idx % 2 == 1)
+                and sh.beat_intent in ("entity_reveal", "reflection")
+                and (idx % 3 == 1)
             )
             if should_frame:
                 sh.composition_layout = "framed_backdrop"
-                if not sh.primary_label and sh.key_entities:
-                    sh.primary_label = str(sh.key_entities[0])[:18]
+                sh.primary_label = ""
                 stats["framed_backdrop"] += 1
                 consec_framed += 1
             else:
                 sh.composition_layout = "fullscreen"
+                sh.primary_label = ""
                 consec_framed = 0
 
     # 3) Verified end-of-phrase data callouts with cooldown and non-spam budget

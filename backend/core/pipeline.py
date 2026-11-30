@@ -3624,12 +3624,17 @@ class JobManager:
                                 )
                             elif eff_img_source in ("stock_auto", "my_folder", "mixed") and sh.source_type in ("stock_video", "stock_photo", "archive_media"):
                                 pref = (
-                                    "archive_media"
-                                    if sh.source_type == "archive_media"
-                                    else ("photo" if sh.source_type == "stock_photo" else "video")
+                                    "video"
+                                    if eff_img_source == "mixed"
+                                    else (
+                                        "archive_media"
+                                        if sh.source_type == "archive_media"
+                                        else ("photo" if sh.source_type == "stock_photo" else "video")
+                                    )
                                 )
                                 allow_arch = bool(
-                                    sh.source_type == "archive_media"
+                                    eff_img_source != "mixed"
+                                    and sh.source_type == "archive_media"
                                     and (
                                         profile.visual.enable_public_domain_archives
                                         or bool(set(active_provs) & {"wikimedia_commons", "internet_archive"})

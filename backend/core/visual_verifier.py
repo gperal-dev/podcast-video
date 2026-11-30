@@ -29,7 +29,11 @@ def _run_hidden_kwargs() -> dict[str, Any]:
 
 
 def _probe_video_duration(video_path: Path, settings: Optional[Settings] = None) -> float:
-    ffprobe_bin = settings.ffprobe_bin if settings else "ffprobe"
+    ffprobe_bin = (
+        str(settings.ffprobe_path)
+        if (settings and getattr(settings, "ffprobe_path", None))
+        else "ffprobe"
+    )
     cmd = [
         ffprobe_bin,
         "-v",
@@ -72,7 +76,11 @@ def extract_shot_verification_frame(
         except Exception:
             return None
 
-    ffmpeg_bin = settings.ffmpeg_bin if settings else "ffmpeg"
+    ffmpeg_bin = (
+        str(settings.ffmpeg_path)
+        if (settings and getattr(settings, "ffmpeg_path", None))
+        else "ffmpeg"
+    )
     vid_dur = _probe_video_duration(media_path, settings) if ext in VIDEO_EXTENSIONS else 0.0
     sample_t = max(0.25, min(max(0.5, shot_duration) * 0.45, (vid_dur * 0.45) if vid_dur > 0.8 else 1.2))
     with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
@@ -327,14 +335,17 @@ def verify_storyboard_screen_alignment(
             stock_fetcher is not None
             and (
                 sh.source_type in ("stock_video", "stock_photo", "archive_media")
-                or (mixed_mode and sh.source_type == "custom_image" and sh.review_status != "green")
+                or (mixed_mode and sh.source_type == "custom_image")
             )
         )
 
         if st == "failed" or (st == "warning" and sc < 0.45):
             if can_auto_repair and stock_fetcher is not None:
-                fallback_q = repair_q or sh.contextual_broll_query or str(bible.get("fallback_query") or "cinematic atmospheric scene")
-                pref_t = "archive_media" if (sh.source_type == "archive_media" or prefer_archive) else ("photo" if sh.source_type == "stock_photo" else "video")
+                use_ambient = mixed_mode
+                fallback_q = repair_q or sh.contextual_broll_query or str(bible.get("fallback_query") or "dramatic clouds sky timelapse")
+                pref_t = "video" if use_ambient else (
+                    "archive_media" if (sh.source_type == "archive_media" or prefer_archive) else ("photo" if sh.source_type == "stock_photo" else "video")
+                )
                 if used_asset_ids is not None and sh.stock_asset_id:
                     used_asset_ids.add(sh.stock_asset_id)
                 rep = stock_fetcher.fetch_verified_asset(
@@ -347,11 +358,11 @@ def verify_storyboard_screen_alignment(
                     visual_bible=bible,
                     llm=llm,
                     enable_vlm=profile.visual.enable_vlm_stock_check,
-                    allow_archive=profile.visual.enable_public_domain_archives and bool(bible.get("prefer_historical_archive")),
+                    allow_archive=False if use_ambient else (profile.visual.enable_public_domain_archives and bool(bible.get("prefer_historical_archive"))),
                     allowed_providers=allowed_providers or list(profile.visual.allowed_media_providers),
                     episode_scope=episode_scope,
                     contextual_broll_query=sh.contextual_broll_query or fallback_q,
-                    ambient_only=mixed_mode and sh.source_type == "custom_image",
+                    ambient_only=use_ambient,
                 )
                 if rep is not None:
                     new_id, new_path, new_mtype, _ = rep

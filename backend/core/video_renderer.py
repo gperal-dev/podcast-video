@@ -60,12 +60,48 @@ def _low_priority_kwargs() -> dict:
 
 def _encoder_args(encoder: str) -> list[str]:
     if encoder == "h264_nvenc":
-        return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22"]
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22", "-g", "60", "-bf", "2"]
     if encoder == "h264_qsv":
-        return ["-c:v", "h264_qsv", "-preset", "faster", "-global_quality", "23"]
+        return ["-c:v", "h264_qsv", "-preset", "faster", "-global_quality", "23", "-g", "60", "-bf", "2"]
     if encoder == "h264_amf":
-        return ["-c:v", "h264_amf", "-quality", "balanced"]
-    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"]
+        return ["-c:v", "h264_amf", "-quality", "balanced", "-g", "60"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-g", "60", "-keyint_min", "30", "-sc_threshold", "0"]
+
+
+def _probe_video_stream_duration(video_path: Path, ffprobe_path: Optional[Path] = None) -> float:
+    """Return actual video stream (v:0) duration in seconds via ffprobe, or container duration fallback."""
+    if not video_path or not video_path.exists():
+        return 0.0
+    bin_path = str(ffprobe_path) if ffprobe_path else "ffprobe"
+    for entry in ("stream=duration", "format=duration"):
+        cmd = [
+            bin_path,
+            "-v",
+            "error",
+            *(["-select_streams", "v:0"] if entry.startswith("stream") else []),
+            "-show_entries",
+            entry,
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(video_path),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                **_low_priority_kwargs(),
+                check=False,
+            )
+            raw = (proc.stdout or "").strip().splitlines()
+            if raw:
+                val = float(raw[0].strip())
+                if val > 0.0:
+                    return val
+        except Exception:
+            continue
+    return 0.0
 
 
 def _run_ffmpeg_with_fallback(
@@ -90,6 +126,7 @@ def _run_ffmpeg_with_fallback(
     p_lo, p_hi = progress_range
 
     for enc in encoders_to_try:
+        fps_args = [] if "-fps_mode" in output_args else ["-fps_mode", "cfr", "-r", "30"]
         cmd = [
             str(ffmpeg_path),
             "-hide_banner",
@@ -100,6 +137,7 @@ def _run_ffmpeg_with_fallback(
             str(threads),
             *base_args,
             *_encoder_args(enc),
+            *fps_args,
             "-pix_fmt",
             "yuv420p",
             *output_args,
@@ -137,6 +175,7 @@ def _run_ffmpeg_with_fallback(
             str(threads),
             *base_args,
             *_encoder_args(enc),
+            *fps_args,
             "-pix_fmt",
             "yuv420p",
             *output_args,
@@ -188,10 +227,36 @@ def _run_ffmpeg_with_fallback(
     raise RuntimeError(f"FFmpeg falló al renderizar vídeo: {last_err[:500]}")
 
 
-def _load_pil_font(font_path: Optional[Path], size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+def _load_pil_font(
+    font_path: Optional[Path],
+    size: int,
+    weight: int = 800,
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     if font_path and font_path.exists():
         try:
-            return ImageFont.truetype(str(font_path), size=size)
+            ft = ImageFont.truetype(str(font_path), size=size)
+            try:
+                axes = ft.get_variation_axes()
+                if axes:
+                    vals: list[float] = []
+                    for ax in axes:
+                        ax_name = ax.get("name", b"")
+                        if isinstance(ax_name, bytes):
+                            ax_name = ax_name.decode("ascii", errors="ignore")
+                        low = str(ax_name).lower()
+                        lo_v = float(ax.get("minimum", 100))
+                        hi_v = float(ax.get("maximum", 900))
+                        def_v = float(ax.get("default", lo_v))
+                        if "weight" in low:
+                            vals.append(max(lo_v, min(hi_v, float(weight))))
+                        elif "optical" in low:
+                            vals.append(max(lo_v, min(hi_v, float(size))))
+                        else:
+                            vals.append(def_v)
+                    ft.set_variation_by_axes(vals)
+            except Exception:
+                pass
+            return ft
         except Exception:
             pass
     return ImageFont.load_default()
@@ -488,36 +553,58 @@ def _rounded_photo_card(
     return card
 
 
-def _draw_corner_label_pill(
+def _draw_split_bottom_labels(
     canvas: Image.Image,
+    rect: tuple[int, int, int, int],
     text: str,
-    x: int,
-    y: int,
     accent_hex: str,
     font_path: Optional[Path],
-    font_size: int = 22,
+    font_size: int = 24,
 ) -> None:
     clean = " ".join(str(text or "").split()).strip()[:22]
     if not clean:
         return
+    rx, ry, rw, rh = rect
     draw = ImageDraw.Draw(canvas)
-    font = _load_pil_font(font_path, font_size)
+    font = _load_pil_font(font_path, font_size, weight=800)
     bb = draw.textbbox((0, 0), clean, font=font)
     tw = max(1, bb[2] - bb[0])
     th = max(1, bb[3] - bb[1])
-    pad_x, pad_y = 14, 7
-    pill_w = tw + pad_x * 2 + 14
+    pad_x, pad_y = 16, 8
+    pill_w = min(rw - 24, tw + pad_x * 2 + 14)
     pill_h = th + pad_y * 2
+    px = rx + 16
+    py = ry + rh - pill_h - 14
     acc = _hex_to_rgb(accent_hex, (234, 179, 8))
     draw.rounded_rectangle(
-        [(x, y), (x + pill_w, y + pill_h)],
+        [(px, py), (px + pill_w, py + pill_h)],
         radius=10,
-        fill=(10, 14, 24, 215),
-        outline=(*acc, 200),
+        fill=(10, 14, 22, 222),
+        outline=(255, 255, 255, 70),
         width=2,
     )
-    draw.ellipse([(x + 10, y + pill_h // 2 - 4), (x + 18, y + pill_h // 2 + 4)], fill=(*acc, 255))
-    draw.text((x + 24, y + pad_y - 2), clean, font=font, fill=(248, 250, 252, 255))
+    draw.rectangle([(px + 8, py + 7), (px + 13, py + pill_h - 7)], fill=(*acc, 255))
+    draw.text((px + 22, py + pad_y - 2), clean, font=font, fill=(255, 255, 255, 255))
+
+
+def _make_panel_mask_and_draw_shadow(
+    shadow_draw: ImageDraw.ImageDraw,
+    mask_path: Path,
+    rx: int,
+    ry: int,
+    fw: int,
+    fh: int,
+    radius: int = 20,
+) -> None:
+    mask = Image.new("L", (fw, fh), 0)
+    mdraw = ImageDraw.Draw(mask)
+    mdraw.rounded_rectangle([(0, 0), (fw - 1, fh - 1)], radius=radius, fill=255)
+    mask.save(mask_path, "PNG")
+    shadow_draw.rounded_rectangle(
+        [(rx - 2, ry + 6), (rx + fw + 2, ry + fh + 10)],
+        radius=radius + 2,
+        fill=(0, 0, 0, 178),
+    )
 
 
 def _render_framed_backdrop_overlay_png(
@@ -530,6 +617,7 @@ def _render_framed_backdrop_overlay_png(
     font_path: Optional[Path] = None,
 ) -> Path:
     """Create transparent RGBA canvas placing full aspect-preserved image cleanly above subtitle zone."""
+    _ = accent_hex, label, font_path
     out_png.parent.mkdir(parents=True, exist_ok=True)
     canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     is_vertical = height >= width
@@ -542,16 +630,6 @@ def _render_framed_backdrop_overlay_png(
     px = max(0, (width - cw) // 2)
     py = max(int(height * 0.06), min(height - ch - int(height * 0.16), center_y - ch // 2))
     canvas.alpha_composite(card, (px, py))
-    if label.strip():
-        _draw_corner_label_pill(
-            canvas,
-            label,
-            x=px + 34,
-            y=max(12, py + ch - 68),
-            accent_hex=accent_hex,
-            font_path=font_path,
-            font_size=max(18, int(width * 0.017)),
-        )
     canvas.save(out_png, "PNG")
     return out_png
 
@@ -572,6 +650,7 @@ def _render_split_dual_frame_png(
     canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     pad = 18
     acc = _hex_to_rgb(accent_hex, (234, 179, 8))
+    both_labels = bool(label_a.strip() and label_b.strip() and label_a.strip().lower() != label_b.strip().lower())
     with open_image_normalized(img_a) as im_a, open_image_normalized(img_b) as im_b:
         if height > width:
             card_w = int(width * 0.84)
@@ -588,10 +667,9 @@ def _render_split_dual_frame_png(
             mid_y = ya + card_a.size[1] + 4
             draw.line([(int(width * 0.28), mid_y), (int(width * 0.72), mid_y)], fill=(*acc, 210), width=3)
             fsize = max(20, int(width * 0.024))
-            if label_a.strip():
-                _draw_corner_label_pill(canvas, label_a, xa + pad + 14, ya + pad + 14, accent_hex, font_path, fsize)
-            if label_b.strip():
-                _draw_corner_label_pill(canvas, label_b, xb + pad + 14, yb + pad + 14, accent_hex, font_path, fsize)
+            if both_labels:
+                _draw_split_bottom_labels(canvas, (xa + pad, ya + pad, card_w, card_h), label_a, accent_hex, font_path, fsize)
+                _draw_split_bottom_labels(canvas, (xb + pad, yb + pad, card_w, card_h), label_b, accent_hex, font_path, fsize)
         else:
             card_w = int(width * 0.42)
             card_h = int(height * 0.60)
@@ -608,11 +686,10 @@ def _render_split_dual_frame_png(
             draw = ImageDraw.Draw(canvas)
             mid_x = xa + card_a.size[0] + gap // 2
             draw.line([(mid_x, ya + pad + 20), (mid_x, ya + card_a.size[1] - pad - 20)], fill=(*acc, 210), width=3)
-            fsize = max(18, int(width * 0.015))
-            if label_a.strip():
-                _draw_corner_label_pill(canvas, label_a, xa + pad + 14, ya + pad + 14, accent_hex, font_path, fsize)
-            if label_b.strip():
-                _draw_corner_label_pill(canvas, label_b, xb + pad + 14, yb + pad + 14, accent_hex, font_path, fsize)
+            fsize = max(20, int(width * 0.016))
+            if both_labels:
+                _draw_split_bottom_labels(canvas, (xa + pad, ya + pad, card_w, card_h), label_a, accent_hex, font_path, fsize)
+                _draw_split_bottom_labels(canvas, (xb + pad, yb + pad, card_w, card_h), label_b, accent_hex, font_path, fsize)
     canvas.save(out_png, "PNG")
     return out_png
 
@@ -626,15 +703,15 @@ def _render_end_callout_png(
     font_path: Optional[Path] = None,
     accent_hex: str = "#EAB308",
 ) -> Path:
-    """Create a sleek translucent lower-interference corner data card PNG displayed at the end of a phrase."""
+    """Create a crisp translucent corner data card PNG displayed at the end of a phrase."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
     canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
     is_vertical = height > width
     lbl_sz = max(16, int(width * (0.022 if is_vertical else 0.014)))
-    val_sz = max(26, int(width * (0.036 if is_vertical else 0.024)))
-    f_lbl = _load_pil_font(font_path, lbl_sz)
-    f_val = _load_pil_font(font_path, val_sz)
+    val_sz = max(28, int(width * (0.038 if is_vertical else 0.025)))
+    f_lbl = _load_pil_font(font_path, lbl_sz, weight=600)
+    f_val = _load_pil_font(font_path, val_sz, weight=800)
 
     clean_lbl = " ".join(str(label or "DATO CLAVE").split()).upper()[:24]
     clean_val = " ".join(str(value or "").split())[:24]
@@ -781,20 +858,34 @@ def _render_single_shot(
                 f"fade=t=out:st={fade_out_st:.3f}:d=0.22:alpha=1[co_{next_in_idx}]"
             )
             f_parts.append(
-                f"[{cur}][co_{next_in_idx}]overlay=0:0:enable='between(t,{c_st:.3f},{c_en:.3f})':shortest=1[vout_co]"
+                f"[{cur}][co_{next_in_idx}]overlay=x='if(lt(t-{c_st:.3f},0.28),-32*(1-(t-{c_st:.3f})/0.28),0)':"
+                f"y=0:enable='between(t,{c_st:.3f},{c_en:.3f})':shortest=1[vout_co]"
             )
             cur = "vout_co"
         f_parts.append(f"[{cur}]fps=30,setsar=1,format=yuv420p[v_seg_fin]")
         _run_ffmpeg_with_fallback(
             ffmpeg_path,
             in_args,
-            ["-filter_complex", ";".join(f_parts), "-map", "[v_seg_fin]", "-t", f"{dur:.3f}", "-an", str(shot_out)],
+            [
+                "-filter_complex",
+                ";".join(f_parts),
+                "-map",
+                "[v_seg_fin]",
+                "-r",
+                "30",
+                "-video_track_timescale",
+                "30000",
+                "-t",
+                f"{dur:.3f}",
+                "-an",
+                str(shot_out),
+            ],
             encoder,
             threads,
         )
         return shot_out
 
-    # Layered Split-Dual Diptych or Framed-over-Living-Backdrop compositions
+    # Layered Split-Dual Diptych or Framed-over-Living-Backdrop with independent foreground + background live motion
     if primary_still is not None and layout in ("split_dual", "framed_backdrop"):
         can_split = layout == "split_dual" and has_sec_still and sec_path is not None
         if can_split or layout == "framed_backdrop":
@@ -810,40 +901,139 @@ def _render_single_shot(
             pre_w = (int(width * 1.18) // 2) * 2
             pre_h = (int(height * 1.18) // 2) * 2
             _prepare_prescaled_image(bg_src, bg_pre, pre_w, pre_h)
-            fg_png = temp_dir / f"{shot.id}_fg_comp.png"
-            if can_split and sec_path is not None:
-                _render_split_dual_frame_png(
-                    primary_still,
-                    sec_path,
-                    fg_png,
-                    width,
-                    height,
-                    accent_hex=eff_accent,
-                    label_a=getattr(shot, "primary_label", "") or "",
-                    label_b=getattr(shot, "secondary_label", "") or "",
-                    font_path=font_path,
-                )
-            else:
-                _render_framed_backdrop_overlay_png(
-                    primary_still,
-                    fg_png,
-                    width,
-                    height,
-                    accent_hex=eff_accent,
-                    label=getattr(shot, "primary_label", "") or "",
-                    font_path=font_path,
-                )
             bg_vf = _build_backdrop_drift_vf(frames, width, height, shot_idx=shot_idx)
+
+            denom = max(1, frames - 1)
+            p_var = f"min(on/{denom},1)"
+            shadow_png = temp_dir / f"{shot.id}_sh_canvas.png"
+            sh_canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+            sh_draw = ImageDraw.Draw(sh_canvas)
+
+            if can_split and sec_path is not None:
+                acc = _hex_to_rgb(eff_accent, (234, 179, 8))
+                is_vert = height > width
+                cw = (int(width * (0.82 if is_vert else 0.42)) // 2) * 2
+                ch = (int(height * (0.27 if is_vert else 0.58)) // 2) * 2
+                if is_vert:
+                    gap = 18
+                    xa = (width - cw) // 2
+                    xb = xa
+                    ya = int(height * 0.13)
+                    yb = ya + ch + gap
+                else:
+                    gap = int(width * 0.025)
+                    total_w = cw * 2 + gap
+                    xa = max(12, (width - total_w) // 2)
+                    xb = xa + cw + gap
+                    ya = max(20, int(height * 0.45) - ch // 2)
+                    yb = ya
+
+                mask_png = temp_dir / f"{shot.id}_split_mask.png"
+                _make_panel_mask_and_draw_shadow(sh_draw, mask_png, xa, ya, cw, ch, radius=18)
+                sh_draw.rounded_rectangle(
+                    [(xb - 2, yb + 6), (xb + cw + 2, yb + ch + 10)],
+                    radius=20,
+                    fill=(0, 0, 0, 178),
+                )
+                sh_canvas = sh_canvas.filter(ImageFilter.GaussianBlur(radius=14))
+                rim_draw = ImageDraw.Draw(sh_canvas)
+                rim_draw.rounded_rectangle([(xa - 1, ya - 1), (xa + cw, ya + ch)], radius=18, outline=(255, 255, 255, 78), width=2)
+                rim_draw.rounded_rectangle([(xb - 1, yb - 1), (xb + cw, yb + ch)], radius=18, outline=(255, 255, 255, 78), width=2)
+                if is_vert:
+                    mid_y = ya + ch + gap // 2
+                    rim_draw.line([(int(width * 0.28), mid_y), (int(width * 0.72), mid_y)], fill=(*acc, 215), width=3)
+                else:
+                    mid_x = xa + cw + gap // 2
+                    rim_draw.line([(mid_x, ya + 24), (mid_x, ya + ch - 24)], fill=(*acc, 215), width=3)
+                sh_canvas.save(shadow_png, "PNG")
+
+                pa_pre = temp_dir / f"{shot.id}_split_a.png"
+                pb_pre = temp_dir / f"{shot.id}_split_b.png"
+                pw = (int(cw * 1.18) // 2) * 2
+                ph = (int(ch * 1.18) // 2) * 2
+                _prepare_prescaled_image(primary_still, pa_pre, pw, ph)
+                _prepare_prescaled_image(sec_path, pb_pre, pw, ph)
+
+                zp_a = f"zoompan=z='1.0+0.055*{p_var}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={cw}x{ch}:fps=30,setsar=1"
+                zp_b = f"zoompan=z='1.055-0.055*{p_var}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={cw}x{ch}:fps=30,setsar=1"
+
+                in_list = [
+                    "-i", str(bg_pre),
+                    "-loop", "1", "-i", str(shadow_png),
+                    "-i", str(pa_pre),
+                    "-loop", "1", "-i", str(mask_png),
+                    "-i", str(pb_pre),
+                ]
+                fc_parts = [
+                    f"[0:v]{bg_vf}[bg]",
+                    "[1:v]format=rgba[sh]",
+                    "[bg][sh]overlay=0:0:shortest=1[bg_sh]",
+                    "[3:v]format=gray,split=2[ma][mb]",
+                    f"[2:v]{zp_a},format=rgba[pa_r]",
+                    f"[4:v]{zp_b},format=rgba[pb_r]",
+                    "[pa_r][ma]alphamerge,fade=t=in:st=0:d=0.20:alpha=1[pa_fg]",
+                    "[pb_r][mb]alphamerge,fade=t=in:st=0.16:d=0.22:alpha=1[pb_fg]",
+                    f"[bg_sh][pa_fg]overlay={xa}:{ya}:shortest=1[s1]",
+                    f"[s1][pb_fg]overlay={xb}:{yb}:shortest=1[vcomp_base]",
+                ]
+                cur_comp = "vcomp_base"
+                nxt_i = 5
+
+                lbl_a = str(getattr(shot, "primary_label", "") or "").strip()
+                lbl_b = str(getattr(shot, "secondary_label", "") or "").strip()
+                if lbl_a and lbl_b and lbl_a.lower() != lbl_b.lower():
+                    lbl_png = temp_dir / f"{shot.id}_split_lbls.png"
+                    lbl_cv = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+                    fsize = max(20, int(width * (0.024 if is_vert else 0.016)))
+                    _draw_split_bottom_labels(lbl_cv, (xa, ya, cw, ch), lbl_a, eff_accent, font_path, fsize)
+                    _draw_split_bottom_labels(lbl_cv, (xb, yb, cw, ch), lbl_b, eff_accent, font_path, fsize)
+                    lbl_cv.save(lbl_png, "PNG")
+                    in_list.extend(["-loop", "1", "-i", str(lbl_png)])
+                    fc_parts.append("[5:v]format=rgba,fade=t=in:st=0.18:d=0.24:alpha=1[slbl]")
+                    fc_parts.append(f"[{cur_comp}][slbl]overlay=0:0:shortest=1[vcomp]")
+                    cur_comp = "vcomp"
+                    nxt_i = 6
+                return _run_with_optional_callout(in_list, ";".join(fc_parts), cur_comp, nxt_i)
+
+            # Single Framed Photo with subtle Ken Burns push-in over drifting living backdrop
+            is_vert = height >= width
+            max_w = int(width * (0.86 if is_vert else 0.78))
+            max_h = int(height * (0.54 if is_vert else 0.65))
+            with open_image_normalized(primary_still) as im_p:
+                iw, ih = im_p.size
+            scale_r = min(max_w / max(1.0, float(iw)), max_h / max(1.0, float(ih)))
+            fw = max(64, (int(iw * scale_r) // 2) * 2)
+            fh = max(64, (int(ih * scale_r) // 2) * 2)
+            center_y = int(height * (0.43 if is_vert else 0.45))
+            px = max(12, (width - fw) // 2)
+            py = max(int(height * 0.06), min(height - fh - int(height * 0.16), center_y - fh // 2))
+
+            mask_png = temp_dir / f"{shot.id}_fr_mask.png"
+            _make_panel_mask_and_draw_shadow(sh_draw, mask_png, px, py, fw, fh, radius=20)
+            sh_canvas = sh_canvas.filter(ImageFilter.GaussianBlur(radius=14))
+            rim_draw = ImageDraw.Draw(sh_canvas)
+            rim_draw.rounded_rectangle([(px - 1, py - 1), (px + fw, py + fh)], radius=20, outline=(255, 255, 255, 76), width=2)
+            sh_canvas.save(shadow_png, "PNG")
+
+            p_pre = temp_dir / f"{shot.id}_fr_pre.png"
+            pw = (int(fw * 1.18) // 2) * 2
+            ph = (int(fh * 1.18) // 2) * 2
+            _prepare_prescaled_image(primary_still, p_pre, pw, ph)
+            zp_p = f"zoompan=z='1.0+0.055*{p_var}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={fw}x{fh}:fps=30,setsar=1"
             fc = (
                 f"[0:v]{bg_vf}[bg];"
-                f"[1:v]format=rgba,fade=t=in:st=0:d=0.18:alpha=1[fg];"
-                f"[bg][fg]overlay=0:0:shortest=1[vcomp]"
+                "[1:v]format=rgba[sh];"
+                "[bg][sh]overlay=0:0:shortest=1[bg_sh];"
+                f"[2:v]{zp_p},format=rgba[p_r];"
+                "[3:v]format=gray[m_g];"
+                "[p_r][m_g]alphamerge,fade=t=in:st=0:d=0.20:alpha=1[p_fg];"
+                f"[bg_sh][p_fg]overlay={px}:{py}:shortest=1[vcomp]"
             )
             return _run_with_optional_callout(
-                ["-i", str(bg_pre), "-loop", "1", "-i", str(fg_png)],
+                ["-i", str(bg_pre), "-loop", "1", "-i", str(shadow_png), "-i", str(p_pre), "-loop", "1", "-i", str(mask_png)],
                 fc,
                 "vcomp",
-                2,
+                4,
             )
 
     if shot.source_type == "custom_image" and custom_image_path and custom_image_path.exists():
@@ -887,7 +1077,7 @@ def _render_single_shot(
         _run_ffmpeg_with_fallback(
             ffmpeg_path,
             ["-i", str(pre_png)],
-            ["-vf", vf, "-t", f"{dur:.3f}", "-an", str(shot_out)],
+            ["-vf", vf, "-r", "30", "-video_track_timescale", "30000", "-t", f"{dur:.3f}", "-an", str(shot_out)],
             encoder,
             threads,
         )
@@ -906,7 +1096,7 @@ def _render_single_shot(
             _run_ffmpeg_with_fallback(
                 ffmpeg_path,
                 ["-i", str(pre_png)],
-                ["-vf", vf, "-t", f"{dur:.3f}", "-an", str(shot_out)],
+                ["-vf", vf, "-r", "30", "-video_track_timescale", "30000", "-t", f"{dur:.3f}", "-an", str(shot_out)],
                 encoder,
                 threads,
             )
@@ -926,7 +1116,7 @@ def _render_single_shot(
             _run_ffmpeg_with_fallback(
                 ffmpeg_path,
                 ["-stream_loop", "-1", "-i", str(media_path)],
-                ["-vf", vf, "-t", f"{dur:.3f}", "-an", str(shot_out)],
+                ["-vf", vf, "-r", "30", "-video_track_timescale", "30000", "-t", f"{dur:.3f}", "-an", str(shot_out)],
                 encoder,
                 threads,
             )
@@ -1297,21 +1487,26 @@ def _normalize_boundary_spec(raw_name: str, tr_dur: float) -> tuple[str, float]:
     return name, max(0.04, round(float(tr_dur), 3))
 
 
-def _run_xfade_batch(
+def _run_xfade_safe_run(
     files: list[Path],
-    nominal_durs: list[float],
-    t_dur: float,
+    run_nominal_durs: list[float],
+    run_tails: list[float],
     out_mp4: Path,
     ffmpeg_path: Path,
+    ffprobe_path: Optional[Path],
     encoder: str,
     threads: int,
-    boundary_specs: Optional[list[tuple[str, float]]] = None,
+    boundary_specs: list[tuple[str, float]],
 ) -> None:
-    """Join <= 8 pre-rendered MP4 segments using contextual xfade transitions with exact cumulative offsets."""
+    """Join a short run (2..4 shots) via xfade probing real stream durations so offsets never truncate."""
     if len(files) == 1:
         shutil.copy2(files[0], out_mp4)
         return
 
+    actual_durs = [
+        _probe_video_stream_duration(f, ffprobe_path) or (run_nominal_durs[k] + run_tails[k])
+        for k, f in enumerate(files)
+    ]
     inputs: list[str] = []
     filters: list[str] = []
     for idx, f in enumerate(files):
@@ -1319,96 +1514,102 @@ def _run_xfade_batch(
         filters.append(f"[{idx}:v]fps=30,settb=AVTB,format=yuv420p[s{idx}]")
 
     cur_label = "s0"
-    cum_offset = nominal_durs[0]
+    cum_offset = 0.0
+    prev_stream_dur = actual_durs[0]
     for i in range(1, len(files)):
         out_label = f"xf{i}"
-        if boundary_specs and (i - 1) < len(boundary_specs):
-            tr_name, tr_dur = _normalize_boundary_spec(boundary_specs[i - 1][0], boundary_specs[i - 1][1])
-        else:
-            tr_name, tr_dur = ("fade", max(0.04, float(t_dur)))
+        tr_name, tr_dur = _normalize_boundary_spec(boundary_specs[i - 1][0], boundary_specs[i - 1][1])
+        target_offset = cum_offset + run_nominal_durs[i - 1]
+        max_safe_offset = max(cum_offset + 0.05, prev_stream_dur - tr_dur - 0.04)
+        offset = round(min(target_offset, max_safe_offset), 4)
         filters.append(
-            f"[{cur_label}][s{i}]xfade=transition={tr_name}:duration={tr_dur:.3f}:offset={cum_offset:.3f}[{out_label}]"
+            f"[{cur_label}][s{i}]xfade=transition={tr_name}:duration={tr_dur:.4f}:offset={offset:.4f}[{out_label}]"
         )
         cur_label = out_label
-        cum_offset += nominal_durs[i]
+        cum_offset = offset
+        prev_stream_dur = offset + actual_durs[i]
 
     fc = ";".join(filters)
     _run_ffmpeg_with_fallback(
         ffmpeg_path,
         inputs,
-        ["-filter_complex", fc, "-map", f"[{cur_label}]", "-an", str(out_mp4)],
+        [
+            "-filter_complex",
+            fc,
+            "-map",
+            f"[{cur_label}]",
+            "-r",
+            "30",
+            "-video_track_timescale",
+            "30000",
+            "-an",
+            str(out_mp4),
+        ],
         encoder,
         threads,
     )
 
 
-def _join_shots_with_xfade(
+def _join_shots_with_transitions(
     shot_files: list[Path],
     nominal_durs: list[float],
-    t_dur: float,
+    boundary_specs: list[tuple[str, float]],
     joined_mp4: Path,
     ffmpeg_path: Path,
+    ffprobe_path: Optional[Path],
     encoder: str,
     threads: int,
     tmp_dir: Path,
-    boundary_specs: Optional[list[tuple[str, float]]] = None,
 ) -> None:
-    """Join shot MP4 segments in batches via contextual xfade preserving exact total nominal duration."""
-    if len(shot_files) <= 8:
-        _run_xfade_batch(
-            shot_files,
-            nominal_durs,
-            t_dur,
-            joined_mp4,
-            ffmpeg_path,
-            encoder,
-            threads,
-            boundary_specs=boundary_specs,
-        )
+    """Partition shots into <=4-shot transition runs joined by fast zero-drift stream-copy concat."""
+    n = len(shot_files)
+    if n == 1:
+        shutil.copy2(shot_files[0], joined_mp4)
         return
 
-    batch_size = 8
-    batch_files: list[Path] = []
-    batch_nominal_durs: list[float] = []
-    inter_specs: list[tuple[str, float]] = []
-    for b_idx in range(0, len(shot_files), batch_size):
-        chunk_files = shot_files[b_idx : b_idx + batch_size]
-        chunk_durs = nominal_durs[b_idx : b_idx + batch_size]
-        chunk_specs = (
-            boundary_specs[b_idx : b_idx + len(chunk_files) - 1]
-            if boundary_specs is not None
-            else None
-        )
-        b_out = tmp_dir / f"xf_batch_{b_idx // batch_size:02d}.mp4"
-        _run_xfade_batch(
-            chunk_files,
-            chunk_durs,
-            t_dur,
-            b_out,
-            ffmpeg_path,
-            encoder,
-            threads,
-            boundary_specs=chunk_specs,
-        )
-        batch_files.append(b_out)
-        batch_nominal_durs.append(sum(chunk_durs))
-        end_boundary_idx = b_idx + len(chunk_files) - 1
-        if end_boundary_idx < len(shot_files) - 1:
-            if boundary_specs and end_boundary_idx < len(boundary_specs):
-                inter_specs.append(boundary_specs[end_boundary_idx])
-            else:
-                inter_specs.append(("fade", t_dur))
+    run_outputs: list[Path] = []
+    start_idx = 0
+    while start_idx < n:
+        end_idx = start_idx
+        while end_idx < n - 1 and boundary_specs[end_idx][1] > 0.0 and (end_idx - start_idx + 1) < 4:
+            end_idx += 1
 
-    _run_xfade_batch(
-        batch_files,
-        batch_nominal_durs,
-        t_dur,
-        joined_mp4,
-        ffmpeg_path,
-        encoder,
-        threads,
-        boundary_specs=inter_specs if inter_specs else None,
-    )
+        if end_idx == start_idx:
+            run_outputs.append(shot_files[start_idx])
+        else:
+            run_files = shot_files[start_idx : end_idx + 1]
+            run_noms = nominal_durs[start_idx : end_idx + 1]
+            run_tails = [
+                boundary_specs[k][1] if k < end_idx else 0.0
+                for k in range(start_idx, end_idx + 1)
+            ]
+            run_specs = boundary_specs[start_idx:end_idx]
+            run_mp4 = tmp_dir / f"xf_run_{start_idx:03d}_{end_idx:03d}.mp4"
+            _run_xfade_safe_run(
+                files=run_files,
+                run_nominal_durs=run_noms,
+                run_tails=run_tails,
+                out_mp4=run_mp4,
+                ffmpeg_path=ffmpeg_path,
+                ffprobe_path=ffprobe_path,
+                encoder=encoder,
+                threads=threads,
+                boundary_specs=run_specs,
+            )
+            run_outputs.append(run_mp4)
+        start_idx = end_idx + 1
+
+    if len(run_outputs) == 1:
+        shutil.copy2(run_outputs[0], joined_mp4)
+    else:
+        _join_shots_with_concat(run_outputs, joined_mp4, ffmpeg_path, tmp_dir)
+
+    probed_joined = _probe_video_stream_duration(joined_mp4, ffprobe_path)
+    expected_total = sum(nominal_durs)
+    if probed_joined <= 0.1 or abs(probed_joined - expected_total) > max(1.8, expected_total * 0.05):
+        raise RuntimeError(
+            f"Duración de vídeo unido inconsistente ({probed_joined:.2f}s vs {expected_total:.2f}s)"
+        )
 
 
 def _score_thumbnail_local(img_path: Path) -> float:
@@ -2285,27 +2486,31 @@ def render_final_video(
             )
 
         use_xfade = bool(profile.visual.enable_smooth_transitions and len(shots) > 1)
-        t_dur = 0.0
         boundary_specs: list[tuple[str, float]] = []
-        if use_xfade:
-            t_dur = round(min(float(profile.visual.transition_sec), min(nominal_durs) * 0.28), 3)
-            if t_dur < 0.08:
-                use_xfade = False
-                t_dur = 0.0
+        run_len = 0
+        for b_i in range(max(0, len(shots) - 1)):
+            if not use_xfade:
+                boundary_specs.append(("cut", 0.0))
+                continue
+            tr_raw = str(getattr(shots[b_i], "transition_style", "") or "").strip().lower()
+            if not tr_raw:
+                tr_raw = "cut" if getattr(shots[b_i], "pacing_tier", "medium") == "fast" else "fade"
+            if tr_raw == "cut" or run_len >= 3:
+                boundary_specs.append(("cut", 0.0))
+                run_len = 0
+                continue
+            pair_cap = min(nominal_durs[b_i], nominal_durs[b_i + 1]) * 0.25
+            raw_d = min(float(profile.visual.transition_sec), pair_cap)
+            tr_frames = int(round(raw_d * 30.0))
+            if tr_frames < 6:
+                boundary_specs.append(("cut", 0.0))
+                run_len = 0
             else:
-                for b_i in range(len(shots) - 1):
-                    pair_cap = min(nominal_durs[b_i], nominal_durs[b_i + 1]) * 0.28
-                    tr_raw = str(getattr(shots[b_i], "transition_style", "") or "").strip().lower()
-                    if not tr_raw:
-                        tr_raw = "cut" if getattr(shots[b_i], "pacing_tier", "medium") == "fast" else "fade"
-                    if tr_raw == "cut":
-                        boundary_specs.append(("fade", 0.04))
-                    else:
-                        d_i = round(min(float(profile.visual.transition_sec), pair_cap), 3)
-                        if d_i < 0.08:
-                            boundary_specs.append(("fade", 0.04))
-                        else:
-                            boundary_specs.append((tr_raw, d_i))
+                tr_frames = min(12, tr_frames)
+                boundary_specs.append((tr_raw, round(tr_frames / 30.0, 4)))
+                run_len += 1
+
+        has_any_xfade = any(d > 0.0 for _, d in boundary_specs)
 
         def _render_all_shots(add_transition_tail: bool) -> list[Path]:
             total_shots = len(shots)
@@ -2334,9 +2539,9 @@ def render_final_video(
                 tail_sec = (
                     boundary_specs[idx][1]
                     if (add_transition_tail and idx < total_shots - 1 and idx < len(boundary_specs))
-                    else (t_dur if add_transition_tail and idx < total_shots - 1 else 0.0)
+                    else 0.0
                 )
-                dur_ov = round(nominal_durs[idx] + tail_sec, 3)
+                dur_ov = round(nominal_durs[idx] + tail_sec, 4)
                 seg_path = tmp_dir / f"seg_{idx:03d}_{'xf' if add_transition_tail else 'cat'}.mp4"
                 _render_single_shot(
                     shot=sh,
@@ -2407,25 +2612,25 @@ def render_final_video(
                         )
                 return rendered_seq
 
-        shot_files = _render_all_shots(add_transition_tail=use_xfade)
+        shot_files = _render_all_shots(add_transition_tail=has_any_xfade)
         if progress_cb:
             progress_cb(68.0, "Concatenando y suavizando transiciones entre planos...")
         joined_mp4 = tmp_dir / "joined.mp4"
-        if use_xfade:
+        if has_any_xfade:
             try:
-                _join_shots_with_xfade(
+                _join_shots_with_transitions(
                     shot_files=shot_files,
                     nominal_durs=nominal_durs,
-                    t_dur=t_dur,
+                    boundary_specs=boundary_specs,
                     joined_mp4=joined_mp4,
                     ffmpeg_path=cfg.ffmpeg_path,
+                    ffprobe_path=cfg.ffprobe_path,
                     encoder=encoder,
                     threads=cfg.ffmpeg_threads,
                     tmp_dir=tmp_dir,
-                    boundary_specs=boundary_specs if boundary_specs else None,
                 )
             except Exception:
-                # Fallback to clean nominal concat if xfade fails on an edge case
+                # Fallback to clean nominal concat if any xfade edge case occurs
                 fallback_shots = _render_all_shots(add_transition_tail=False)
                 _join_shots_with_concat(fallback_shots, joined_mp4, cfg.ffmpeg_path, tmp_dir)
         else:
@@ -2657,6 +2862,11 @@ def render_final_video(
                 progress_range=(75.0, 93.0),
                 progress_label="Aplicando subtítulos y mezcla final",
             )
+            v_stream_dur = _probe_video_stream_duration(output_mp4, cfg.ffprobe_path)
+            if v_stream_dur > 0.1 and v_stream_dur < body_dur - 2.5:
+                raise RuntimeError(
+                    f"El flujo de vídeo final se truncó ({v_stream_dur:.1f}s frente a {body_dur:.1f}s de audio)."
+                )
             if progress_cb:
                 progress_cb(94.0, "Seleccionando mejor miniatura local...")
             _select_best_thumbnail(
@@ -3013,6 +3223,11 @@ def render_final_video(
                         )
 
             final_dur = intro_dur_actual + total_bo_dur
+            v_stream_dur = _probe_video_stream_duration(output_mp4, cfg.ffprobe_path)
+            if v_stream_dur > 0.1 and v_stream_dur < final_dur - 2.5:
+                raise RuntimeError(
+                    f"El flujo de vídeo final se truncó ({v_stream_dur:.1f}s frente a {final_dur:.1f}s esperados)."
+                )
             try:
                 probed_fin = get_audio_duration(output_mp4, cfg)
                 if probed_fin > 0.5:

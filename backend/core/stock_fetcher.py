@@ -582,10 +582,10 @@ class StockFetcher:
         )
 
         ambient_rule = (
-            "\nMODO AMBIENTE NEUTRO (MIXTO) ESTRICTO: En este modo SOLO puedes aceptar escenas ambientales neutras "
-            "(nubes, cielo, paisajes, arquitectura general, atmósferas limpias coherentes con la época y el tono). "
-            "RECHAZA (selected=0) cualquier candidato que muestre personas reconocibles en primer plano, modelos/vehículos "
-            "específicos erróneos, texto/marcas de agua o elementos anacrónicos modernos.\n"
+            "\nMODO AMBIENTE NEUTRO (MIXTO) ESTRICTO: En este modo SOLO puedes aceptar escenas ambientales neutras SIN sujetos problemáticos "
+            "(nubes en movimiento, cielo dramático, niebla, horizontes, paisajes, luces bokeh o arquitectura neutra coherente con la época y el tono). "
+            "RECHAZA OBLIGATORIAMENTE (selected=0) cualquier candidato que muestre aviones/vehículos específicos, escenas bélicas de archivo, "
+            "gráficos/pantallas de datos modernos, oficinas actuales, personas reconocibles en primer plano o marcas de agua.\n"
             if ambient_only
             else ""
         )
@@ -713,9 +713,12 @@ class StockFetcher:
         fallback_q = _sanitize_query(str(bible.get("fallback_query") or "cinematic dramatic atmosphere"), forbidden)
 
         active_providers = set(allowed_providers) if allowed_providers is not None else set(DEFAULT_MEDIA_PROVIDERS)
-        archive_providers = active_providers & {"wikimedia_commons", "internet_archive"}
         allow_pexels = "pexels" in active_providers
         allow_pixabay = "pixabay" in active_providers
+        if ambient_only and (allow_pexels or allow_pixabay):
+            active_providers = active_providers - {"wikimedia_commons", "internet_archive"}
+            allow_archive = False
+        archive_providers = active_providers & {"wikimedia_commons", "internet_archive"}
         vlm_checks = 0
         max_vlm_checks = 2
         effective_scope = episode_scope if episode_scope is not None else self.episode_scope

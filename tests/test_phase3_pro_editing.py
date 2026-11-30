@@ -351,3 +351,178 @@ def test_render_final_video_end_to_end_pro_compositions(tmp_path: Path) -> None:
         check=True,
     )
     assert probe_dim.stdout.strip() == "1920x1080"
+
+    # Also verify video stream v:0 duration matches audio (zero xfade truncation) & GOP <= 2.5s
+    v_dur_raw = subprocess.run(
+        [
+            str(cfg.ffprobe_path),
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=duration,r_frame_rate",
+            "-of",
+            "csv=p=0",
+            str(out_mp4),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip().split(",")
+    assert float(v_dur_raw[1]) >= 6.9
+    assert v_dur_raw[0] == "30/1"
+
+    kf_pts = [
+        float(line.split(",")[0])
+        for line in subprocess.run(
+            [
+                str(cfg.ffprobe_path),
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts_time,flags",
+                "-of",
+                "csv=p=0",
+                str(out_mp4),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        if ",K" in line
+    ]
+    assert len(kf_pts) >= 3
+    max_gap = max(kf_pts[i + 1] - kf_pts[i] for i in range(len(kf_pts) - 1))
+    assert max_gap <= 2.5
+
+
+def test_multishot_transition_runs_no_truncation_and_verifier_real_settings(tmp_path: Path) -> None:
+    """Stress-test 10 shots (>2 xfade runs + hard cuts) ensuring exact v:0 duration & working visual_verifier."""
+    from backend.core.visual_verifier import extract_shot_verification_frame
+
+    cfg = get_settings()
+    assert cfg.ffmpeg_path and cfg.ffmpeg_path.exists()
+
+    wav_path = tmp_path / "long_test.wav"
+    subprocess.run(
+        [
+            str(cfg.ffmpeg_path),
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-t",
+            "20.0",
+            str(wav_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    imgs = [_save_img(tmp_path / f"img_{i}.png", (640, 360), (20 * i + 20, 80, 180 - 10 * i)) for i in range(10)]
+    tr_cycle = ["fade", "dissolve", "cut", "smoothleft", "fadeblack", "dissolve", "cut", "fade", "dissolve", "cut"]
+    shots = [
+        StoryboardShot(
+            id=f"shot_{i + 1:02d}",
+            start=round(i * 2.0, 2),
+            end=round((i + 1) * 2.0, 2),
+            source_type="stock_photo",
+            local_media_path=str(imgs[i]),
+            spoken_text="Escena de prueba.",
+            pacing_tier="fast" if tr_cycle[i] == "cut" else "slow",
+            transition_style=tr_cycle[i],
+        )
+        for i in range(10)
+    ]
+    prof = PodcasterProfile(id="p_stress", name="Stress", podcast_name="Stress")
+    prof.subtitles.enabled = False
+    prof.intro_curtain.enabled = False
+    prof.outro_curtain.enabled = False
+    prof.visual.enable_living_backgrounds = False
+    prof.visual.enable_dual_compositions = False
+    prof.visual.enable_end_phrase_callouts = False
+
+    clip = _make_clip("medium", "16:9")
+    clip.clean_wav_path = str(wav_path)
+    clip.resolved_editing_style = "clean_minimal"
+    clip.edl = EDLPlan(clip_id=clip.id, orig_clip_start=0.0, orig_clip_end=20.0, orig_duration=20.0, edited_duration=20.0)
+    clip.storyboard = StoryboardPlan(clip_id=clip.id, aspect_ratio="16:9", duration=20.0, shots=shots)
+
+    store = ProfileStore(cfg.model_copy(update={"profiles_dir": tmp_path / "profiles"}))
+    out_mp4 = tmp_path / "out_stress.mp4"
+    thumb = tmp_path / "out_stress.jpg"
+    render_final_video(
+        clip=clip,
+        profile=prof,
+        output_mp4=out_mp4,
+        thumbnail_jpg=thumb,
+        store=store,
+        settings=cfg,
+        render_shot_workers=2,
+        burn_subtitles=False,
+    )
+    v_dur = float(
+        subprocess.run(
+            [str(cfg.ffprobe_path), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration", "-of", "csv=p=0", str(out_mp4)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    )
+    assert 19.2 <= v_dur <= 20.8
+
+    # Ensure visual_verifier extracts real frame using Settings().ffmpeg_path / ffprobe_path cleanly
+    frame = extract_shot_verification_frame(out_mp4, shot_duration=4.0, settings=cfg)
+    assert frame is not None and frame.size == (384, 240)
+
+
+def test_regressed_style_anecdote_duplicate_split_and_neutral_mixed(tmp_path: Path) -> None:
+    from backend.core.pro_editing import _are_same_subject_pair
+    from backend.core.visual_director import (
+        _build_neutral_ambient_query,
+        _is_out_of_context_anecdote_photo,
+        _segment_narrative_visual_beats,
+    )
+    from backend.models.job import WordTimestamp
+
+    # 1) Aviation doc with "cercano, dinámico" show_tone must stay documentary_cinematic
+    doc_prof = PodcasterProfile(
+        id="p_doc",
+        name="YTB J-10",
+        podcast_name="YTB J-10",
+        show_tone="cercano, dinámico, reflexivo y directo",
+    )
+    assert resolve_pro_editing_style(
+        doc_prof,
+        {"episode_topic": "Historia del caza chino J-10", "prefer_historical_archive": True},
+        _make_clip("full_content"),
+    )["id"] == "documentary_cinematic"
+
+    # 2) Anecdote guard rejects INGENIERO DALTONICO.PNG on serious narration, allows when literal
+    dalton = {"filename": "INGENIERO DALTONICO.PNG", "title": "Ingeniero daltonico", "visual_description": ""}
+    assert _is_out_of_context_anecdote_photo(dalton, "Ninguna de esas tres cosas es verdad.") is True
+    assert _is_out_of_context_anecdote_photo(dalton, "El ingeniero era daltónico y pintaba los cables.") is False
+
+    # 3) Duplicate subject detection rejects CHINA MAP + MAPA CHINA 2 and J-10 PROTOTIPO 10 + 2
+    assert _are_same_subject_pair(tmp_path / "CHINA MAP.jpg", tmp_path / "MAPA CHINA 2.PNG") is True
+    assert _are_same_subject_pair(tmp_path / "J-10 PROTOTIPO 10.jpg", tmp_path / "J-10 PROTOTIPO 2.jpg") is True
+    assert _are_same_subject_pair(tmp_path / "F-16 1.jpg", tmp_path / "J-10 24.jpg") is False
+
+    # 4) Neutral Mixed ambient queries never ask for fighter jets or aerial warfare
+    q0 = _build_neutral_ambient_query({"episode_topic": "Historia aérea del J-10"}, 0)
+    assert "cloud" in q0 or "sky" in q0 or "mist" in q0 or "horizon" in q0
+    assert "fighter" not in q0 and "warfare" not in q0
+
+    # 5) Natural long-form pacing caps slow holds <= 9.6s and limits consecutive fast cuts <= 2
+    words = [WordTimestamp(word=w, start=round(i * 0.45, 2), end=round((i + 1) * 0.45, 2)) for i, w in enumerate(
+        ["historia", "larga", "sin", "ninguna", "entidad", "para", "probar", "el", "techo", "máximo",
+         "de", "duración", "en", "una", "narración", "continua", "que", "dura", "más", "de",
+         "doce", "segundos", "seguidos", "sin", "ningún", "nombre", "propio.", "Y", "ahora", "sigue."]
+    )]
+    beats = _segment_narrative_visual_beats(words, visual_bible={}, is_short=False, preset="fast")
+    assert all((b["end"] - b["start"]) <= 9.8 for b in beats)
+

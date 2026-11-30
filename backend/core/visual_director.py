@@ -182,21 +182,24 @@ def _segment_narrative_visual_beats(
 
     scale = 0.85 if preset == "ultra_fast" else (1.20 if preset == "relaxed" else (1.08 if preset == "balanced" else 1.0))
     if is_short:
-        fast_min, fast_max = max(1.2, 1.3 * scale), max(2.2, 2.8 * scale)
-        med_min, med_max = max(2.5, min(pace_min, 2.8) * scale), max(4.0, 4.8 * scale)
-        slow_target, hard_max = max(4.5, 5.4 * scale), max(6.2, 7.2 * scale)
+        fast_min, fast_max = max(1.3, 1.55 * scale), max(2.2, 2.6 * scale)
+        med_min, med_max = max(2.5, min(pace_min, 2.8) * scale), max(3.8, 4.3 * scale)
+        slow_target, hard_max = max(4.4, 5.2 * scale), max(5.8, 6.4 * scale)
     else:
-        fast_min, fast_max = max(1.3, 1.4 * scale), max(2.4, 3.1 * scale)
-        med_min, med_max = max(3.0, min(pace_min, 3.5) * scale), max(4.8, min(pace_max, 6.0) * scale)
-        slow_target, hard_max = max(6.0, 8.2 * scale), max(9.5, 11.2 * scale)
+        fast_min, fast_max = max(2.0, 2.1 * scale), max(3.0, 3.4 * scale)
+        med_min, med_max = max(3.4, min(pace_min, 3.8) * scale), max(5.2, min(pace_max, 6.2) * scale)
+        slow_target, hard_max = max(6.2, 7.6 * scale), max(8.5, min(9.2, 9.0 * scale))
 
+    max_consec_fast = 3 if is_short else 2
+    consec_fast = 0
+    seen_main_entities: set[str] = set()
     beats: list[dict[str, Any]] = []
     cur_words: list[WordTimestamp] = []
     cur_start = words[0].start
     prev_entities: set[str] = set()
 
-    def _flush_beat(buffer: list[WordTimestamp]) -> None:
-        nonlocal prev_entities
+    def _flush_beat(buffer: list[WordTimestamp], force_non_fast: bool = False) -> None:
+        nonlocal prev_entities, consec_fast
         if not buffer:
             return
         b_start = round(buffer[0].start, 2)
@@ -206,19 +209,22 @@ def _segment_narrative_visual_beats(
         ents = _extract_visual_entities(txt, visual_bible)
         has_cmp = bool(_COMPARISON_WORDS_RE.search(txt))
         has_data = bool(_DATA_NUMBER_RE.search(txt))
+        novel_ents = [e for e in ents if e.lower() not in prev_entities]
 
-        if has_cmp:
+        if not force_non_fast and has_cmp and dur <= med_max:
             tier, intent, tr_style = "fast", "comparison", "cut"
-        elif has_data and dur <= fast_max + 1.0:
+        elif not force_non_fast and has_data and dur <= fast_max + 0.8:
             tier, intent, tr_style = "fast", "data_point", "cut"
-        elif ents and (set(e.lower() for e in ents) - prev_entities or dur <= fast_max + 0.6):
+        elif not force_non_fast and novel_ents and dur <= fast_max + 0.4:
             tier, intent, tr_style = "fast", "entity_reveal", "cut"
-        elif dur >= (4.2 if is_short else 5.0):
+        elif dur >= (4.4 if is_short else 6.0):
             tier, intent, tr_style = "slow", "reflection", "crossfade"
         else:
             tier, intent, tr_style = "medium", "explanation", "cut"
 
+        consec_fast = (consec_fast + 1) if tier == "fast" else 0
         prev_entities = {e.lower() for e in ents}
+        seen_main_entities.update(e.lower() for e in ents)
         beats.append(
             {
                 "start": b_start,
@@ -239,7 +245,10 @@ def _segment_narrative_visual_beats(
         txt_so_far = " ".join(x.word for x in cur_words)
         ents_so_far = _extract_visual_entities(txt_so_far, visual_bible)
         new_ents = {e.lower() for e in ents_so_far} - prev_entities
-        has_fast_signal = bool(new_ents or _COMPARISON_WORDS_RE.search(txt_so_far) or _DATA_NUMBER_RE.search(txt_so_far))
+        allow_fast = consec_fast < max_consec_fast
+        has_fast_signal = allow_fast and bool(
+            new_ents or _COMPARISON_WORDS_RE.search(txt_so_far) or _DATA_NUMBER_RE.search(txt_so_far)
+        )
 
         next_gap = (words[idx + 1].start - w.end) if idx + 1 < len(words) else 1.0
         clean_w = w.word.strip()
@@ -247,35 +256,44 @@ def _segment_narrative_visual_beats(
         ends_clause = ends_sentence or clean_w.endswith((",", ";", ":"))
 
         next_lookahead = " ".join(x.word for x in words[idx + 1 : idx + 5]) if idx + 1 < len(words) else ""
-        next_has_new_ent = bool(
-            {e.lower() for e in _extract_visual_entities(next_lookahead, visual_bible)} - {e.lower() for e in ents_so_far}
-        ) or bool(_COMPARISON_WORDS_RE.search(next_lookahead))
+        next_has_new_ent = allow_fast and (
+            bool({e.lower() for e in _extract_visual_entities(next_lookahead, visual_bible)} - {e.lower() for e in ents_so_far})
+            or bool(_COMPARISON_WORDS_RE.search(next_lookahead))
+        )
 
         should_cut = False
+        force_non_fast = False
         if idx == len(words) - 1:
             should_cut = True
         elif has_fast_signal and dur >= fast_min and (ends_clause or next_gap >= 0.18 or next_has_new_ent):
             should_cut = True
         elif has_fast_signal and dur >= fast_max:
             should_cut = True
-        elif not has_fast_signal and dur >= med_min and next_has_new_ent and (ends_clause or next_gap >= 0.16):
+        elif dur >= med_min and next_has_new_ent and (ends_clause or next_gap >= 0.16):
             should_cut = True
-        elif not has_fast_signal and dur >= slow_target and (ends_sentence or next_gap >= 0.25):
+        elif not has_fast_signal and dur >= med_max and ends_sentence:
             should_cut = True
-        elif not has_fast_signal and dur >= med_max and ends_sentence and len(ents_so_far) > 0:
+            force_non_fast = not allow_fast
+        elif not has_fast_signal and dur >= slow_target and (ends_sentence or ends_clause or next_gap >= 0.22):
             should_cut = True
-        elif dur >= hard_max and (ends_clause or next_gap >= 0.15 or dur >= hard_max * 1.15):
+            force_non_fast = True
+        elif dur >= hard_max:
             should_cut = True
+            force_non_fast = not allow_fast
 
         if should_cut:
-            _flush_beat(cur_words)
+            _flush_beat(cur_words, force_non_fast=force_non_fast)
             cur_words = []
 
     if cur_words:
-        _flush_beat(cur_words)
+        _flush_beat(cur_words, force_non_fast=(consec_fast >= max_consec_fast))
 
-    # Merge tiny trailing fragment cleanly into preceding beat if below minimum cut threshold
-    if len(beats) >= 2 and (beats[-1]["end"] - beats[-1]["start"]) < 1.2:
+    # Merge tiny trailing fragment cleanly into preceding beat only when combined duration stays within ceiling
+    if (
+        len(beats) >= 2
+        and (beats[-1]["end"] - beats[-1]["start"]) < 1.2
+        and (beats[-1]["end"] - beats[-2]["start"]) <= hard_max + 0.6
+    ):
         prev_b = beats[-2]
         last_b = beats.pop()
         prev_b["end"] = last_b["end"]
@@ -1286,6 +1304,72 @@ def _audit_my_folder_assignments(
     return out
 
 
+_ANECDOTE_GUARDS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("daltonico", "daltónico"), ("dalton", "daltón", "color")),
+    (("dormido", "pizarra"), ("dormid", "duerm", "pizarra", "cansad", "desmay", "tiza", "siesta")),
+    (("caricatura", "meme", "chiste", "broma", "comico", "cómico"), ("chiste", "broma", "caricatura", "meme", "gracia", "reir", "risa")),
+)
+
+_NEUTRAL_AMBIENT_POOLS: dict[str, tuple[str, ...]] = {
+    "sky": (
+        "dramatic clouds sky timelapse",
+        "dark stormy sky clouds",
+        "golden sunset clouds aerial",
+        "misty mountain horizon dusk",
+        "foggy twilight landscape slow",
+        "dramatic twilight clouds moving",
+        "cinematic horizon mist sunrise",
+        "night stars sky clouds slow",
+    ),
+    "tech": (
+        "dark abstract light bokeh",
+        "minimalist studio shadows slow",
+        "soft blue atmospheric mist",
+        "city lights bokeh night",
+        "dark glass reflection abstract",
+        "clean dark gradient mist",
+    ),
+    "general": (
+        "dramatic clouds sky timelapse",
+        "misty landscape horizon dusk",
+        "dark atmospheric light mist",
+        "cinematic sunset clouds moving",
+        "foggy valley morning mist",
+        "dark ambient light bokeh",
+    ),
+}
+
+
+def _is_out_of_context_anecdote_photo(photo: Optional[dict[str, Any]], spoken_text: str) -> bool:
+    """Reject comic/anecdote user photos whenever the spoken text does not literally tell that anecdote."""
+    if not photo:
+        return False
+    p_blob = _strip_accents(
+        f"{photo.get('filename', '')} {photo.get('title', '')} {photo.get('canonical_subject', '')} {photo.get('visual_description', '')}"
+    ).lower()
+    s_blob = _strip_accents(spoken_text or "").lower()
+    for photo_keys, spoken_keys in _ANECDOTE_GUARDS:
+        if any(pk in p_blob for pk in photo_keys):
+            if not any(sk in s_blob for sk in spoken_keys):
+                return True
+    return False
+
+
+def _build_neutral_ambient_query(visual_bible: Optional[dict[str, Any]], idx: int) -> str:
+    """Return a rotating strictly neutral, era-safe atmospheric video query for Mixed mode."""
+    bible = visual_bible or {}
+    blob = _strip_accents(
+        f"{bible.get('episode_topic', '')} {bible.get('era_or_setting', '')} {bible.get('visual_style', '')}"
+    ).lower()
+    if any(k in blob for k in ("aviac", "caza", "guerra", "vuelo", "aereo", "historia", "militar", "barco")):
+        pool = _NEUTRAL_AMBIENT_POOLS["sky"]
+    elif any(k in blob for k in ("tecnolog", "ia", "software", "finanz", "datos", "empresa")):
+        pool = _NEUTRAL_AMBIENT_POOLS["tech"]
+    else:
+        pool = _NEUTRAL_AMBIENT_POOLS["general"]
+    return pool[idx % len(pool)]
+
+
 def _build_my_folder_prompt(profile: PodcasterProfile, mixed_mode: bool = False) -> str:
     mixed_clause = (
         "\n9. MODO MIXTO ACTIVO: Para cualquier tramo sin foto exacta en tu carpeta, `contextual_broll_query` debe ser "
@@ -1562,6 +1646,14 @@ def build_my_folder_storyboard(
                 if c_fix.get("reason"):
                     rationale = c_fix["reason"]
 
+        if chosen_photo is not None and _is_out_of_context_anecdote_photo(chosen_photo, spoken):
+            chosen_photo = None
+            tier = "none"
+            is_repeat = False
+            repeated_from = None
+            confidence = "none"
+            rationale = "Foto anecdótica descartada al no narrarse esa anécdota en este tramo."
+
         v_sugg = str(m_info.get("requested_visual") or m_info.get("visual_suggestion") or "").strip()
         if _is_weak_visual_suggestion(v_sugg):
             if chosen_photo and (chosen_photo.get("visual_description") or chosen_photo.get("canonical_subject")):
@@ -1614,7 +1706,9 @@ def build_my_folder_storyboard(
             )
         else:
             # Missing match and mixed/contextual_stock enabled: resolve via context-safe ambient stock in Phase 4
-            stock_stype = "archive_media" if prefer_archive else "stock_video"
+            stock_stype = "stock_video" if mixed_mode else ("archive_media" if prefer_archive else "stock_video")
+            ambient_q = _build_neutral_ambient_query(bible, idx) if mixed_mode else (ctx_q or q)
+            ambient_ctx = _build_neutral_ambient_query(bible, idx + 3) if mixed_mode else ctx_q
             if mixed_mode:
                 ai_badge = "Ambiente neutro (modo Mixto)"
                 ai_detail = (
@@ -1628,8 +1722,8 @@ def build_my_folder_storyboard(
                     start=float(ch["start"]),
                     end=float(ch["end"]),
                     source_type=stock_stype,  # type: ignore[arg-type]
-                    stock_query=(ctx_q or fallback_query) if mixed_mode else (ctx_q or q),
-                    contextual_broll_query=ctx_q,
+                    stock_query=ambient_q,
+                    contextual_broll_query=ambient_ctx,
                     reason=spoken[:180],
                     spoken_text=spoken[:320],
                     visual_suggestion=v_sugg[:160],
