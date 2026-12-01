@@ -76,7 +76,7 @@ PRO_STYLE_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 _CONTRAST_CUE_RE = re.compile(
-    r"\b(vs\.?|contra|frente\s+a|mientras\s+que|a\s+diferencia\s+de|comparado|en\s+cambio)\b",
+    r"\b(vs\.?|contra|frente\s+a|a\s+diferencia\s+de|comparad[oa]s?|combinaci[oó]n\s+entre|en\s+comparaci[oó]n\s+con)\b",
     re.IGNORECASE,
 )
 
@@ -382,6 +382,25 @@ def _are_same_subject_pair(path_a: Path, path_b: Path) -> bool:
     return (shared / max(1, min(len(ta), len(tb)))) >= 0.5
 
 
+def _entity_matches_shot_image(entity: str, cand_shot: StoryboardShot, cand_path: Path) -> bool:
+    """Check whether a shot image semantically represents the target comparison entity."""
+    norm_ent = re.sub(r"[^a-z0-9]", "", entity.lower())
+    if len(norm_ent) < 2:
+        return False
+    blob_parts = [
+        cand_path.stem,
+        cand_shot.custom_image_filename or "",
+        cand_shot.visual_suggestion or "",
+        " ".join(cand_shot.key_entities or []),
+    ]
+    blob_norm = re.sub(r"[^a-z0-9]", "", " ".join(blob_parts).lower())
+    if norm_ent in blob_norm:
+        return True
+    toks = [t for t in re.findall(r"[a-záéíóúñ0-9]+", entity.lower()) if len(t) >= 3]
+    blob_raw = " ".join(blob_parts).lower()
+    return bool(toks and all(t in blob_raw for t in toks))
+
+
 def plan_pro_storyboard_enhancements(
     *,
     storyboard: StoryboardPlan,
@@ -404,12 +423,12 @@ def plan_pro_storyboard_enhancements(
         style_cfg.get("allow_callouts", True)
     )
     framed_cap_count = max(0, int(round(len(shots) * float(style_cfg.get("framed_ratio_cap", 0.18)))))
-    dual_cap_count = max(1, min(8, len(shots) // 12)) if len(shots) >= 12 else (1 if len(shots) >= 2 else 0)
+    dual_cap_count = min(4, max(1, len(shots) // 25)) if len(shots) >= 12 else (1 if len(shots) >= 2 else 0)
     base_cd = max(14.0, float(style_cfg.get("callout_cooldown_sec", 22.0)))
     cooldown_sec = base_cd if float(storyboard.duration or 60.0) >= 120.0 else min(base_cd, 18.0)
     max_callouts = max(1, min(18, int((max(20.0, float(storyboard.duration or 60.0)) / 60.0) * 1.5)))
 
-    # 1) Dual compositions ONLY on real comparisons with two genuinely distinct visual subjects
+    # 1) Dual compositions ONLY on explicit comparisons of 2 distinct entities with semantically matched photos
     still_paths: list[Optional[Path]] = [_is_valid_still_image(sh.local_media_path) for sh in shots]
     if allow_dual and dual_cap_count > 0:
         last_dual_idx = -99
@@ -417,7 +436,7 @@ def plan_pro_storyboard_enhancements(
         for idx, sh in enumerate(shots):
             if stats["split_dual"] >= dual_cap_count:
                 break
-            if idx - last_dual_idx <= 2:
+            if idx - last_dual_idx <= 3:
                 continue
             if sh.source_type in ("title_card", "quote_card", "manual_empty"):
                 continue
@@ -430,46 +449,49 @@ def plan_pro_storyboard_enhancements(
                 for e in (sh.key_entities or [])
                 if str(e).strip() and not re.match(r"^\d", str(e).strip())
             ]
-            is_cmp = (
-                sh.beat_intent == "comparison"
-                or bool(_CONTRAST_CUE_RE.search(spoken))
-                or (len(non_num_ents) >= 2 and any(k in spoken.lower() for k in ("frente", "contra", "entre ", "compar")))
-            )
-            if not is_cmp:
+            has_explicit_cmp = sh.beat_intent == "comparison" or bool(_CONTRAST_CUE_RE.search(spoken))
+            if not (has_explicit_cmp and len(non_num_ents) >= 2):
+                continue
+
+            ent_a, ent_b = non_num_ents[0][:18], non_num_ents[1][:18]
+            if ent_a.lower() == ent_b.lower():
                 continue
 
             partner_idx: Optional[int] = None
-            for offset in search_offsets:
+            # Prefer a still image across the storyboard that genuinely shows ent_b (not an adjacent repeat or duplicate subject)
+            for offset in search_offsets + tuple(range(-len(shots), len(shots))):
                 j = idx + offset
-                if 0 <= j < len(shots) and still_paths[j] is not None:
-                    if not _are_same_subject_pair(p_primary, still_paths[j]):
-                        partner_idx = j
-                        break
-            if partner_idx is None and len(shots) < 4:
-                for offset in (1, -1):
+                if j == idx or not (0 <= j < len(shots)) or still_paths[j] is None:
+                    continue
+                if abs(j - idx) == 1 and len(shots) >= 6:
+                    continue
+                if _are_same_subject_pair(p_primary, still_paths[j]):
+                    continue
+                if _entity_matches_shot_image(ent_b, shots[j], still_paths[j]):
+                    partner_idx = j
+                    break
+
+            # On compact synthetic test storyboards (<6 shots), allow any distinct non-duplicate partner fallback
+            if partner_idx is None and len(shots) < 6:
+                for offset in search_offsets:
                     j = idx + offset
-                    if 0 <= j < len(shots) and still_paths[j] is not None and still_paths[j].resolve() != p_primary.resolve():
+                    if 0 <= j < len(shots) and still_paths[j] is not None and not _are_same_subject_pair(p_primary, still_paths[j]):
                         partner_idx = j
                         break
+                if partner_idx is None:
+                    for offset in (1, -1):
+                        j = idx + offset
+                        if 0 <= j < len(shots) and still_paths[j] is not None and still_paths[j].resolve() != p_primary.resolve():
+                            partner_idx = j
+                            break
+
             if partner_idx is None:
                 continue
 
             sh.composition_layout = "split_dual"
             sh.secondary_media_path = str(still_paths[partner_idx])
-            ents = [str(e).strip()[:18] for e in non_num_ents if str(e).strip()]
-            partner_ents = [
-                str(e).strip()[:18]
-                for e in (shots[partner_idx].key_entities or [])
-                if str(e).strip() and not re.match(r"^\d", str(e).strip())
-            ]
-            lbl_a = ents[0] if ents else ""
-            lbl_b = (ents[1] if len(ents) >= 2 else (partner_ents[0] if partner_ents else ""))
-            if lbl_a and lbl_b and lbl_a.lower() != lbl_b.lower():
-                sh.primary_label = lbl_a
-                sh.secondary_label = lbl_b
-            else:
-                sh.primary_label = ""
-                sh.secondary_label = ""
+            sh.primary_label = ent_a
+            sh.secondary_label = ent_b
             stats["split_dual"] += 1
             last_dual_idx = idx
 

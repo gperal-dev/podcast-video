@@ -180,6 +180,7 @@ def _evaluate_shots_batch(
     llm: OpenRouterClient,
     visual_bible: dict[str, Any],
     episode_name: str,
+    mixed_mode: bool = False,
 ) -> dict[int, dict[str, Any]]:
     """Run one batched VLM audit call for up to 6 shots and map results back to shot indices."""
     panels = [(pos + 1, im) for pos, (_, _, im) in enumerate(shots_batch)]
@@ -197,8 +198,9 @@ def _evaluate_shots_batch(
         spoken = (sh.spoken_text or sh.reason or "").strip()[:220]
         wanted = (sh.ai_requested_visual or sh.visual_suggestion or sh.stock_query or "").strip()[:140]
         ents = ", ".join(sh.key_entities or [])
+        amb_tag = " [AMBIENTE_NEUTRO_MIXTO]" if (mixed_mode and sh.source_type == "stock_video") else ""
         lines.append(
-            f"[{slot}] tipo={sh.source_type} | entidades=[{ents}] | subtítulo=\"{spoken}\" | esperado=\"{wanted}\""
+            f"[{slot}] tipo={sh.source_type}{amb_tag} | entidades=[{ents}] | subtítulo=\"{spoken}\" | esperado=\"{wanted}\""
         )
 
     sys_prompt = (
@@ -209,6 +211,9 @@ def _evaluate_shots_batch(
         "- `warning` (score 0.40..0.69): relación parcial o genérica/ambiental aceptable, o leve duda visual para revisar.\n"
         "- `failed` (score 0.0..0.39): error grave — muestra otro modelo/vehículo/persona distinto al citado, anacronismo moderno en tema histórico, "
         "caricatura/meme fuera de lugar, marca de agua visible, texto basura o escena completamente desconectada.\n"
+        "- REGLA `[AMBIENTE_NEUTRO_MIXTO]`: si el plano lleva esa etiqueta es un vídeo ambiental neutro de relleno en modo Mixto (cielo, nubes, paisaje, horizonte, luces desenfocadas o atmósfera general). "
+        "Considéralo `verified` (score >= 0.75) siempre que sea limpio, neutro y coherente con la época/tono; NO lo suspendas solo porque no muestre literalmente el objeto nombrado en el subtítulo, "
+        "y suspéndelo ÚNICAMENTE si muestra personas en primer plano fuera de contexto, vehículos erróneos, oficinas modernas anacrónicas o marcas de agua.\n"
         "Cuando devuelvas `failed` o `warning`, sugiere `repair_query` (2-4 palabras en INGLÉS de escena real/ambiental coherente).\n"
         "Responde JSON estricto:\n"
         '{"verdicts": [{"slot": 1, "status": "verified|warning|failed", "score": 0.9, "issue": "explicación breve en español", "repair_query": "english query"}]}'
@@ -315,6 +320,7 @@ def verify_storyboard_screen_alignment(
                     llm=llm,
                     visual_bible=bible,
                     episode_name=episode_name,
+                    mixed_mode=mixed_mode,
                 )
             )
         except Exception:
@@ -373,8 +379,12 @@ def verify_storyboard_screen_alignment(
                         sh.stock_query = fallback_q
                         if sh.source_type != "archive_media":
                             sh.source_type = "stock_photo" if new_mtype == "photo" else "stock_video"
-                        if mixed_mode and sh.review_status != "green":
+                        if mixed_mode:
+                            sh.custom_image_id = None
+                            sh.custom_image_filename = None
                             sh.review_status = "yellow"
+                            sh.ai_decision_badge = "Ambiente neutro (autocorregido)"
+                            sh.review_note = f"{sh.ai_requested_visual} → Ambiente neutro (autocorregido)" if sh.ai_requested_visual else "Ambiente neutro (autocorregido)"
                         repair_candidates.append((idx, sh, new_frame))
                         continue
 
@@ -383,7 +393,11 @@ def verify_storyboard_screen_alignment(
             sh.verification_note = issue or "La imagen en pantalla no coincide con el subtítulo."
             if not sh.review_note:
                 sh.review_note = sh.verification_note
-            sh.review_status = "red" if (render_policy == "pause_for_review" or sc < 0.35) else "yellow"
+            has_existing_video = sh.source_type in ("stock_video", "stock_photo", "archive_media") and bool(sh.local_media_path)
+            if mixed_mode and has_existing_video:
+                sh.review_status = "yellow"
+            else:
+                sh.review_status = "red" if (render_policy == "pause_for_review" or sc < 0.35) else "yellow"
             stats["failed"] += 1
         elif st == "warning":
             sh.verification_status = "warning"
@@ -410,6 +424,7 @@ def verify_storyboard_screen_alignment(
                         llm=llm,
                         visual_bible=bible,
                         episode_name=episode_name,
+                        mixed_mode=mixed_mode,
                     )
                 )
             except Exception:
@@ -431,7 +446,8 @@ def verify_storyboard_screen_alignment(
                 sh.verification_status = "failed"
                 sh.verification_score = rsc
                 sh.verification_note = r_issue or "No se encontró reemplazo exacto tras autocorrección."
-                sh.review_status = "red" if render_policy == "pause_for_review" else "yellow"
+                has_existing_video = sh.source_type in ("stock_video", "stock_photo", "archive_media") and bool(sh.local_media_path)
+                sh.review_status = "yellow" if (mixed_mode and has_existing_video) else ("red" if render_policy == "pause_for_review" else "yellow")
                 stats["failed"] += 1
             elif rst == "warning":
                 sh.verification_status = "warning"

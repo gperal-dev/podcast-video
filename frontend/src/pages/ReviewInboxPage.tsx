@@ -105,7 +105,39 @@ const SEMAPHORE_META: Record<
 const POOL_DRAG_PATH_MIME = "application/x-review-pool-path";
 const POOL_DRAG_TITLE_MIME = "application/x-review-pool-title";
 const IMG_FILE_RE = /\.(png|jpe?g|webp|avif|jfif|bmp|tiff?|gif|ico|heic|heif)$/i;
+const VIDEO_FILE_RE = /\.(mp4|mov|webm|mkv|m4v)$/i;
 const IMG_ACCEPT = ".png,.jpg,.jpeg,.webp,.avif,.jfif,.bmp,.tiff,.tif,.gif,.heic,.heif,image/*";
+const SHOT_MEDIA_ACCEPT = ".png,.jpg,.jpeg,.webp,.avif,.jfif,.bmp,.tiff,.tif,.gif,.heic,.heif,.mp4,.mov,.webm,.mkv,.m4v,image/*,video/*";
+
+const TRANSITION_LABELS: Record<string, string> = {
+  cut: "Corte seco",
+  fade: "Fundido",
+  dissolve: "Disolver",
+  fadeblack: "Fundido a negro",
+  smoothleft: "Deslizar izq.",
+  smoothright: "Deslizar der.",
+  wipeleft: "Barrido izq.",
+  wiperight: "Barrido der.",
+};
+
+const LAYOUT_LABELS: Record<string, string> = {
+  fullscreen: "Pantalla completa",
+  framed_backdrop: "Fondo vivo enmarcado",
+  split_dual: "Doble imagen (comparar)",
+};
+
+const STYLE_LABELS: Record<string, string> = {
+  documentary_cinematic: "Documental Cinematográfico",
+  modern_editorial: "Editorial Moderno",
+  dynamic_retention: "Retención Dinámica",
+  clean_minimal: "Minimalista Limpio",
+};
+
+function shotHasAssignedMedia(shot: StoryboardShot): boolean {
+  if (shot.source_type === "title_card" || shot.source_type === "quote_card") return true;
+  if (shot.source_type === "manual_empty") return false;
+  return Boolean(shot.local_media_path || shot.custom_image_filename);
+}
 
 interface PoolTreeNode {
   name: string;
@@ -166,8 +198,7 @@ function resolveShotStatus(shot: StoryboardShot): ShotReviewStatus {
 
 function isVideoShot(shot: StoryboardShot): boolean {
   if (shot.source_type === "stock_video") return true;
-  const pathLow = (shot.local_media_path || "").toLowerCase();
-  return pathLow.endsWith(".mp4") || pathLow.endsWith(".webm") || pathLow.endsWith(".mov");
+  return VIDEO_FILE_RE.test(shot.local_media_path || "");
 }
 
 function shotSuggestionText(shot: StoryboardShot): string {
@@ -605,17 +636,135 @@ export function ReviewInboxPage({
     file: File | undefined,
   ) => {
     if (!file) return;
+    if (!IMG_FILE_RE.test(file.name) && !VIDEO_FILE_RE.test(file.name) && !file.type.startsWith("image/") && !file.type.startsWith("video/")) {
+      onAnnounce("Formato no soportado. Sube una imagen o vídeo (.mp4, .mov, .webm).");
+      return;
+    }
     const key = `${job.job_id}::${clip.id}::${shot.id}`;
     setBusyKey(key);
     try {
       const updated = await api.uploadShotImage(job.job_id, clip.id, shot.id, file);
       onJobUpdated(updated);
       loadPool();
-      onAnnounce(`Imagen aplicada en ${clip.metadata.titles?.[0] || clip.slug} (${shot.id}).`);
+      const labelWord = VIDEO_FILE_RE.test(file.name) || file.type.startsWith("video/") ? "Vídeo" : "Imagen";
+      onAnnounce(`${labelWord} aplicado en ${clip.metadata.titles?.[0] || clip.slug} (${shot.id}).`);
     } catch (err) {
-      onAnnounce(err instanceof Error ? err.message : "No se pudo subir la imagen.");
+      onAnnounce(err instanceof Error ? err.message : "No se pudo subir el recurso.");
     } finally {
       setBusyKey(null);
+    }
+  };
+
+  const [presentationDrafts, setPresentationDrafts] = useState<
+    Record<
+      string,
+      {
+        end_callout_label: string;
+        end_callout_value: string;
+        primary_label: string;
+        secondary_label: string;
+        card_title: string;
+        card_subtitle: string;
+      }
+    >
+  >({});
+
+  const getPresentationDraft = (shotKey: string, shot: StoryboardShot) =>
+    presentationDrafts[shotKey] || {
+      end_callout_label: shot.end_callout_label || "",
+      end_callout_value: shot.end_callout_value || "",
+      primary_label: shot.primary_label || "",
+      secondary_label: shot.secondary_label || "",
+      card_title: shot.card_title || "",
+      card_subtitle: shot.card_subtitle || "",
+    };
+
+  const setPresentationField = (
+    shotKey: string,
+    shot: StoryboardShot,
+    field: "end_callout_label" | "end_callout_value" | "primary_label" | "secondary_label" | "card_title" | "card_subtitle",
+    val: string,
+  ) => {
+    setPresentationDrafts((prev) => ({
+      ...prev,
+      [shotKey]: {
+        ...(prev[shotKey] || {
+          end_callout_label: shot.end_callout_label || "",
+          end_callout_value: shot.end_callout_value || "",
+          primary_label: shot.primary_label || "",
+          secondary_label: shot.secondary_label || "",
+          card_title: shot.card_title || "",
+          card_subtitle: shot.card_subtitle || "",
+        }),
+        [field]: val,
+      },
+    }));
+  };
+
+  const handleUpdateShotPresentation = async (
+    job: JobState,
+    clip: ClipCandidate,
+    shot: StoryboardShot,
+    payload: Parameters<typeof api.updateShotPresentation>[3],
+  ) => {
+    const key = `${job.job_id}::${clip.id}::${shot.id}`;
+    setBusyKey(key);
+    try {
+      const updated = await api.updateShotPresentation(job.job_id, clip.id, shot.id, payload);
+      onJobUpdated(updated);
+      setPresentationDrafts((prev) => {
+        if (!prev[key]) return prev;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
+      onAnnounce(`Presentación en pantalla actualizada (${shot.id}).`);
+    } catch (err) {
+      onAnnounce(err instanceof Error ? err.message : "No se pudo actualizar la presentación.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleUploadSecondaryForShot = async (
+    job: JobState,
+    clip: ClipCandidate,
+    shot: StoryboardShot,
+    file: File | undefined,
+  ) => {
+    if (!file) return;
+    const key = `${job.job_id}::${clip.id}::${shot.id}`;
+    setBusyKey(key);
+    try {
+      const updated = await api.uploadShotSecondaryImage(job.job_id, clip.id, shot.id, file);
+      onJobUpdated(updated);
+      onAnnounce(`Segunda imagen de comparación aplicada en ${shot.id}.`);
+    } catch (err) {
+      onAnnounce(err instanceof Error ? err.message : "No se pudo subir la segunda imagen.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDropSecondaryOnShot = async (
+    e: DragEvent<HTMLElement>,
+    job: JobState,
+    clip: ClipCandidate,
+    shot: StoryboardShot,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const poolPath = e.dataTransfer.getData(POOL_DRAG_PATH_MIME);
+    if (poolPath) {
+      await handleUpdateShotPresentation(job, clip, shot, {
+        secondary_media_path: poolPath,
+        composition_layout: "split_dual",
+      });
+      return;
+    }
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      await handleUploadSecondaryForShot(job, clip, shot, file);
     }
   };
 
@@ -1671,6 +1820,532 @@ export function ReviewInboxPage({
     </aside>
   );
 
+  /* ------------------------- Main WYSIWYG Preview & Editor ------------------------- */
+
+  const renderClipEditingSummary = (job: JobState, clip: ClipCandidate) => {
+    const shots = clip.storyboard?.shots || [];
+    if (shots.length === 0) return null;
+    const framedCount = shots.filter((s) => s.composition_layout === "framed_backdrop").length;
+    const dualCount = shots.filter((s) => s.composition_layout === "split_dual").length;
+    const calloutCount = shots.filter((s) => Boolean((s.end_callout_value || "").trim())).length;
+    const styleName = STYLE_LABELS[clip.resolved_editing_style || ""] || clip.resolved_editing_style || "Estándar";
+    const backdropUrl = clip.living_backdrop_path
+      ? api.clipBackdropUrl(job.job_id, clip.id, job.updated_at)
+      : null;
+
+    return (
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-[11px]"
+        style={{ borderColor: "var(--border-subtle)", backgroundColor: "rgba(0,0,0,0.12)" }}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {backdropUrl && (
+            <img
+              src={backdropUrl}
+              alt="Fondo vivo del vídeo"
+              title="Fondo vivo temático generado para composiciones y tarjetas"
+              className="h-6 w-10 rounded border object-cover"
+              style={{ borderColor: "var(--border-subtle)" }}
+            />
+          )}
+          <span className="font-bold" style={{ color: "var(--ink-primary)" }}>
+            Edición en pantalla: {styleName}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2" style={{ color: "var(--ink-secondary)" }}>
+          <span>📺 {shots.length - framedCount - dualCount} completa</span>
+          <span>·</span>
+          <span>✨ {framedCount} fondo vivo</span>
+          <span>·</span>
+          <span>🖼️ {dualCount} doble imagen</span>
+          <span>·</span>
+          <span>📊 {calloutCount} fichas datos</span>
+        </div>
+      </div>
+    );
+  };
+
+  const renderShotVisualCanvas = ({
+    job,
+    clip,
+    shot,
+    profile,
+    isLargePreview = false,
+    isPlayingPreview = false,
+    onImageClick,
+  }: {
+    job: JobState;
+    clip: ClipCandidate;
+    shot: StoryboardShot;
+    profile?: PodcasterProfile;
+    isLargePreview?: boolean;
+    isPlayingPreview?: boolean;
+    onImageClick?: () => void;
+  }) => {
+    const rev = `${job.updated_at}_${shot.custom_image_id || shot.custom_image_filename || ""}_${shot.secondary_media_path || ""}`;
+    const hasMedia = shotHasAssignedMedia(shot);
+    const primaryUrl = hasMedia && shot.source_type !== "title_card" && shot.source_type !== "quote_card"
+      ? api.shotPreviewUrl(job.job_id, clip.id, shot.id, rev)
+      : null;
+    const secondaryUrl = shot.secondary_media_path
+      ? api.shotSecondaryPreviewUrl(job.job_id, clip.id, shot.id, rev)
+      : null;
+    const backdropUrl = clip.living_backdrop_path
+      ? api.clipBackdropUrl(job.job_id, clip.id, job.updated_at)
+      : null;
+    const layout = shot.composition_layout || "fullscreen";
+    const accent = profile?.subtitles?.highlight_color || "#EAB308";
+    const hasCallout = Boolean((shot.end_callout_value || "").trim());
+
+    const calloutOverlay = hasCallout ? (
+      <div
+        className={`pointer-events-none absolute top-2 left-2 z-20 flex items-stretch gap-1.5 rounded-md border px-2 py-1 shadow-lg ${
+          isLargePreview ? "max-w-[65%]" : "max-w-[78%]"
+        }`}
+        style={{
+          backgroundColor: "rgba(12, 16, 26, 0.88)",
+          borderColor: "rgba(255,255,255,0.22)",
+        }}
+        title="Se muestra en los últimos segundos de la frase"
+      >
+        <div className="w-1 shrink-0 rounded-full" style={{ backgroundColor: accent }} />
+        <div className="min-w-0 leading-tight">
+          <div className="truncate text-[9px] font-semibold tracking-wider text-slate-300 uppercase">
+            {shot.end_callout_label || "DATO CLAVE"} · FIN FRASE
+          </div>
+          <div className={`${isLargePreview ? "text-xs" : "text-[11px]"} truncate font-extrabold text-white`}>
+            {shot.end_callout_value}
+          </div>
+        </div>
+      </div>
+    ) : null;
+
+    if (shot.source_type === "title_card" || shot.source_type === "quote_card") {
+      return (
+        <div className="relative flex h-full w-full items-center justify-center overflow-hidden bg-slate-950 p-3 text-center">
+          {backdropUrl && (
+            <img src={backdropUrl} alt="" className="absolute inset-0 h-full w-full object-cover opacity-35 blur-[2px]" />
+          )}
+          <div className="relative z-10 max-w-[90%] space-y-1">
+            <div className="mx-auto h-1 w-10 rounded-full" style={{ backgroundColor: accent }} />
+            <div className={`${isLargePreview ? "text-sm" : "text-xs"} font-extrabold text-white`}>
+              {shot.card_title || shot.reason || "Tarjeta editorial"}
+            </div>
+            {shot.card_subtitle && (
+              <div className="text-[10px] text-slate-200">{shot.card_subtitle}</div>
+            )}
+          </div>
+          {calloutOverlay}
+        </div>
+      );
+    }
+
+    if (!primaryUrl) {
+      return (
+        <div className="flex h-full w-full flex-col items-center justify-center p-3 text-center">
+          <UploadCloud className="h-6 w-6" style={{ color: "var(--danger)" }} />
+          <p className="mt-1 font-bold" style={{ color: "var(--ink-primary)" }}>
+            Arrastra una foto o vídeo
+          </p>
+          <p className="text-[10px]" style={{ color: "var(--ink-secondary)" }}>
+            del banco derecho o de tu PC
+          </p>
+        </div>
+      );
+    }
+
+    if (layout === "split_dual" && !isVideoShot(shot)) {
+      const isVertical = clip.aspect_ratio === "9:16";
+      const bothLabels = Boolean(
+        shot.primary_label?.trim() &&
+          shot.secondary_label?.trim() &&
+          shot.primary_label.trim().toLowerCase() !== shot.secondary_label.trim().toLowerCase(),
+      );
+      return (
+        <div
+          className="relative flex h-full w-full items-center justify-center overflow-hidden bg-slate-950 p-2"
+          onClick={onImageClick}
+        >
+          {backdropUrl && (
+            <img src={backdropUrl} alt="" className="absolute inset-0 h-full w-full object-cover opacity-80 blur-[2px]" />
+          )}
+          <div
+            className={`relative z-10 flex h-full w-full items-center justify-center gap-1.5 ${
+              isVertical ? "flex-col py-3" : "flex-row px-1.5 py-2"
+            }`}
+          >
+            <div className="relative h-full w-full flex-1 overflow-hidden rounded-md border border-white/25 bg-black/50 shadow-lg">
+              <img src={primaryUrl} alt="Comparativa 1" className="h-full w-full object-cover" />
+              {bothLabels && (
+                <span className="absolute bottom-1 left-1 rounded bg-black/80 px-1.5 py-0.5 text-[9px] font-bold text-white">
+                  {shot.primary_label}
+                </span>
+              )}
+            </div>
+            <div
+              className={isVertical ? "h-0.5 w-16 shrink-0" : "h-3/4 w-0.5 shrink-0"}
+              style={{ backgroundColor: accent }}
+            />
+            <div className="relative flex h-full w-full flex-1 items-center justify-center overflow-hidden rounded-md border border-white/25 bg-black/60 shadow-lg">
+              {secondaryUrl ? (
+                <>
+                  <img src={secondaryUrl} alt="Comparativa 2" className="h-full w-full object-cover" />
+                  {bothLabels && (
+                    <span className="absolute bottom-1 left-1 rounded bg-black/80 px-1.5 py-0.5 text-[9px] font-bold text-white">
+                      {shot.secondary_label}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span className="px-2 text-center text-[10px] font-semibold text-amber-300">
+                  Falta 2ª imagen (arrastra abajo)
+                </span>
+              )}
+            </div>
+          </div>
+          {calloutOverlay}
+        </div>
+      );
+    }
+
+    if (layout === "framed_backdrop" && !isVideoShot(shot)) {
+      return (
+        <div
+          className={`relative flex h-full w-full items-center justify-center overflow-hidden bg-slate-950 ${
+            onImageClick ? "cursor-zoom-in" : ""
+          } ${isLargePreview ? "p-4" : "p-2.5"}`}
+          onClick={onImageClick}
+        >
+          {backdropUrl && (
+            <img src={backdropUrl} alt="" className="absolute inset-0 h-full w-full object-cover opacity-85 blur-[2px]" />
+          )}
+          <img
+            src={primaryUrl}
+            alt={shot.id}
+            className="relative z-10 max-h-[86%] max-w-[86%] rounded-md border border-white/25 object-contain shadow-2xl transition-transform duration-700"
+            style={{ transform: isPlayingPreview ? "scale(1.04)" : "scale(1.0)" }}
+          />
+          {calloutOverlay}
+        </div>
+      );
+    }
+
+    if (isVideoShot(shot)) {
+      return (
+        <div className="relative h-full w-full bg-black">
+          <video
+            key={shot.id + rev}
+            src={primaryUrl}
+            controls={!isLargePreview}
+            muted
+            loop
+            playsInline
+            autoPlay
+            onClick={(e) => e.stopPropagation()}
+            className="h-full w-full object-cover"
+          />
+          <span className="pointer-events-none absolute top-1.5 right-1.5 z-20 rounded bg-black/75 px-1.5 py-0.5 text-[9px] font-bold text-amber-300">
+            VÍDEO
+          </span>
+          {calloutOverlay}
+        </div>
+      );
+    }
+
+    return (
+      <div className={`relative h-full w-full overflow-hidden ${onImageClick ? "cursor-zoom-in" : ""}`} onClick={onImageClick}>
+        <img
+          key={shot.id + rev}
+          src={primaryUrl}
+          alt={shot.id}
+          className="h-full w-full object-cover transition-transform duration-700"
+          style={{ transform: isPlayingPreview ? "scale(1.06)" : "scale(1.0)" }}
+        />
+        {calloutOverlay}
+      </div>
+    );
+  };
+
+  const renderShotPresentationEditor = (
+    job: JobState,
+    clip: ClipCandidate,
+    shot: StoryboardShot,
+    compact = false,
+  ) => {
+    const sKey = `${job.job_id}::${clip.id}::${shot.id}`;
+    const draft = getPresentationDraft(sKey, shot);
+    const curLayout = shot.composition_layout || "fullscreen";
+    const curTrans = shot.transition_style || "cut";
+    const rev = `${job.updated_at}_${shot.secondary_media_path || ""}`;
+    const hasSecondary = Boolean(shot.secondary_media_path);
+    const body = (
+      <div
+        className="space-y-2.5 text-[11px]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div>
+            <label className="mb-0.5 block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+              Cómo se verá en pantalla
+            </label>
+            <select
+              value={curLayout}
+              disabled={busyKey === sKey || isVideoShot(shot)}
+              onChange={(e) =>
+                handleUpdateShotPresentation(job, clip, shot, {
+                  composition_layout: e.target.value as "fullscreen" | "framed_backdrop" | "split_dual",
+                })
+              }
+              className="studio-input w-full px-2 py-1 text-[11px]"
+            >
+              <option value="fullscreen">Pantalla completa</option>
+              <option value="framed_backdrop">Enmarcado sobre fondo vivo</option>
+              <option value="split_dual">Doble imagen (comparación)</option>
+            </select>
+          </div>
+          <div>
+            <label className="mb-0.5 block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+              Transición siguiente
+            </label>
+            <select
+              value={curTrans}
+              disabled={busyKey === sKey}
+              onChange={(e) =>
+                handleUpdateShotPresentation(job, clip, shot, {
+                  transition_style: e.target.value,
+                })
+              }
+              className="studio-input w-full px-2 py-1 text-[11px]"
+            >
+              {Object.entries(TRANSITION_LABELS).map(([k, lbl]) => (
+                <option key={k} value={k}>
+                  {lbl}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* End-of-phrase data callout editor */}
+        <div className="rounded-md border p-2" style={{ borderColor: "var(--border-subtle)", backgroundColor: "rgba(0,0,0,0.08)" }}>
+          <div className="mb-1 font-semibold" style={{ color: "var(--ink-primary)" }}>
+            📊 Texto destacado en pantalla (final de frase)
+          </div>
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[1fr_1fr_auto_auto]">
+            <input
+              type="text"
+              value={draft.end_callout_label}
+              onChange={(e) => setPresentationField(sKey, shot, "end_callout_label", e.target.value)}
+              placeholder="Etiqueta (ej. ALCANCE)"
+              maxLength={24}
+              className="studio-input px-2 py-1 text-[11px]"
+            />
+            <input
+              type="text"
+              value={draft.end_callout_value}
+              onChange={(e) => setPresentationField(sKey, shot, "end_callout_value", e.target.value)}
+              placeholder="Dato literal (ej. 200 km)"
+              maxLength={24}
+              className="studio-input px-2 py-1 text-[11px]"
+            />
+            <button
+              type="button"
+              disabled={busyKey === sKey}
+              onClick={() =>
+                handleUpdateShotPresentation(job, clip, shot, {
+                  end_callout_label: draft.end_callout_label,
+                  end_callout_value: draft.end_callout_value,
+                })
+              }
+              className="studio-btn-primary px-2.5 py-1 text-[11px] font-semibold"
+            >
+              Guardar
+            </button>
+            {shot.end_callout_value && (
+              <button
+                type="button"
+                disabled={busyKey === sKey}
+                onClick={() =>
+                  handleUpdateShotPresentation(job, clip, shot, {
+                    end_callout_label: "",
+                    end_callout_value: "",
+                  })
+                }
+                className="studio-btn-secondary px-2 py-1 text-[11px]"
+              >
+                Quitar
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Split-dual 2nd comparison image + labels */}
+        {curLayout === "split_dual" && (
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onDrop={(e) => handleDropSecondaryOnShot(e, job, clip, shot)}
+            className="space-y-1.5 rounded-md border border-dashed p-2"
+            style={{ borderColor: "rgba(56,189,248,0.45)", backgroundColor: "rgba(56,189,248,0.06)" }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
+                🖼️ 2ª imagen (comparación)
+              </span>
+              <div className="flex items-center gap-1.5">
+                <label className="studio-btn-secondary inline-flex cursor-pointer items-center gap-1 px-2 py-0.5 text-[10px] font-semibold">
+                  <ImagePlus className="h-3 w-3" /> Cambiar 2ª
+                  <input
+                    type="file"
+                    accept={IMG_ACCEPT}
+                    className="sr-only"
+                    onChange={(e) => {
+                      handleUploadSecondaryForShot(job, clip, shot, e.target.files?.[0]);
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+                {hasSecondary && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleUpdateShotPresentation(job, clip, shot, {
+                        secondary_media_path: "",
+                        composition_layout: "fullscreen",
+                      })
+                    }
+                    className="studio-btn-secondary px-2 py-0.5 text-[10px]"
+                  >
+                    Quitar doble
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {hasSecondary ? (
+                <img
+                  src={api.shotSecondaryPreviewUrl(job.job_id, clip.id, shot.id, rev)}
+                  alt="2ª imagen"
+                  className="h-10 w-16 shrink-0 rounded border object-cover"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                />
+              ) : (
+                <div className="flex h-10 w-16 shrink-0 items-center justify-center rounded border border-dashed text-[9px] text-amber-300">
+                  Arrastra foto
+                </div>
+              )}
+              <div className="grid flex-1 grid-cols-2 gap-1.5">
+                <input
+                  type="text"
+                  value={draft.primary_label}
+                  onChange={(e) => setPresentationField(sKey, shot, "primary_label", e.target.value)}
+                  placeholder="Etiqueta izq."
+                  maxLength={20}
+                  className="studio-input px-2 py-1 text-[11px]"
+                />
+                <input
+                  type="text"
+                  value={draft.secondary_label}
+                  onChange={(e) => setPresentationField(sKey, shot, "secondary_label", e.target.value)}
+                  placeholder="Etiqueta der."
+                  maxLength={20}
+                  className="studio-input px-2 py-1 text-[11px]"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  handleUpdateShotPresentation(job, clip, shot, {
+                    primary_label: draft.primary_label,
+                    secondary_label: draft.secondary_label,
+                  })
+                }
+                className="studio-btn-secondary px-2 py-1 text-[11px] font-semibold"
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        )}
+
+        {(shot.source_type === "title_card" || shot.source_type === "quote_card") && (
+          <div className="space-y-1.5 rounded-md border p-2" style={{ borderColor: "var(--border-subtle)" }}>
+            <div className="font-semibold" style={{ color: "var(--ink-primary)" }}>
+              Texto de la tarjeta editorial
+            </div>
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[1fr_1fr_auto]">
+              <input
+                type="text"
+                value={draft.card_title}
+                onChange={(e) => setPresentationField(sKey, shot, "card_title", e.target.value)}
+                placeholder="Título en pantalla"
+                className="studio-input px-2 py-1 text-[11px]"
+              />
+              <input
+                type="text"
+                value={draft.card_subtitle}
+                onChange={(e) => setPresentationField(sKey, shot, "card_subtitle", e.target.value)}
+                placeholder="Subtítulo opcional"
+                className="studio-input px-2 py-1 text-[11px]"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  handleUpdateShotPresentation(job, clip, shot, {
+                    card_title: draft.card_title,
+                    card_subtitle: draft.card_subtitle,
+                  })
+                }
+                className="studio-btn-primary px-2.5 py-1 text-[11px] font-semibold"
+              >
+                Guardar
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+
+    if (compact) {
+      return (
+        <details
+          onClick={(e) => e.stopPropagation()}
+          className="mt-1.5 rounded-md border text-[11px]"
+          style={{ borderColor: "var(--border-subtle)", backgroundColor: "rgba(0,0,0,0.06)" }}
+        >
+          <summary className="flex cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 font-semibold" style={{ color: "var(--ink-primary)" }}>
+            <span className="truncate">
+              🎬 {LAYOUT_LABELS[curLayout] || curLayout} · {TRANSITION_LABELS[curTrans] || curTrans}
+              {shot.end_callout_value ? ` · 📊 ${shot.end_callout_value}` : ""}
+            </span>
+            <span className="shrink-0 text-[10px]" style={{ color: "var(--accent)" }}>
+              Editar pantalla
+            </span>
+          </summary>
+          <div className="border-t p-2.5" style={{ borderColor: "var(--border-subtle)" }}>
+            {body}
+          </div>
+        </details>
+      );
+    }
+
+    return (
+      <div className="studio-card-subtle space-y-2 p-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-bold" style={{ color: "var(--ink-primary)" }}>
+            Qué saldrá en pantalla en esta escena ({formatDuration(shot.end - shot.start)})
+          </span>
+          <span className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+            {LAYOUT_LABELS[curLayout] || curLayout} · {TRANSITION_LABELS[curTrans] || curTrans}
+          </span>
+        </div>
+        {body}
+      </div>
+    );
+  };
+
   /* ------------------------- Main JSX ------------------------- */
 
   const renderAiDecisionDropdown = (shot: StoryboardShot, status: ShotReviewStatus) => {
@@ -1691,7 +2366,9 @@ export function ReviewInboxPage({
       (status === "green"
         ? "Máxima fiabilidad"
         : status === "red"
-          ? "Sin imagen asignada"
+          ? shotHasAssignedMedia(shot)
+            ? "Fallo de verificación (revisar)"
+            : "Sin imagen asignada"
           : "Revisión recomendada");
     const detail = (shot.ai_decision_detail || shot.review_note || "").trim();
     const dotColor = status === "green" ? "#16A34A" : status === "red" ? "#DC2626" : "#D97706";
@@ -1800,7 +2477,7 @@ export function ReviewInboxPage({
               {pendingVideos.length} {pendingVideos.length === 1 ? "vídeo pendiente" : "vídeos pendientes"}
             </span>
             <span className="inline-flex items-center gap-1">
-              <StatusDot color="#DC2626" /> {totalRedCount} vacíos
+              <StatusDot color="#DC2626" /> {totalRedCount} pendientes
             </span>
             <span className="inline-flex items-center gap-1">
               <StatusDot color="#D97706" /> {totalYellowCount} a revisar
@@ -1998,7 +2675,7 @@ export function ReviewInboxPage({
                   }`}
                 >
                   <StatusDot color={quickFilter === "red" ? "#FFFFFF" : "#DC2626"} />
-                  <span>Vacíos ({totalRedCount})</span>
+                  <span>Pendientes ({totalRedCount})</span>
                 </button>
                 <button
                   type="button"
@@ -2236,48 +2913,45 @@ export function ReviewInboxPage({
                       </div>
 
                       {!isCollapsed && (
-                        <div className="grid grid-cols-1 gap-3.5 p-4 md:grid-cols-2 lg:grid-cols-3">
-                          {renderContentHookCard(vid.job, vid.clip)}
-                          {vid.filteredShots.map((item) => {
-                            const { job, profile, clip, shot, status, key } = item;
-                            const meta = SEMAPHORE_META[status];
-                            const isDrag = dragKey === key;
-                            const isBusy = busyKey === key;
-                            const hasMedia =
-                              shot.source_type !== "manual_empty" &&
-                              (shot.local_media_path || shot.custom_image_filename);
-                            const previewSrc = hasMedia
-                              ? api.shotPreviewUrl(job.job_id, clip.id, shot.id, job.updated_at)
-                              : null;
-                            const profImgs = [...(profile?.custom_images || []), ...(job.episode_images || [])];
+                        <>
+                          {renderClipEditingSummary(vid.job, vid.clip)}
+                          <div className="grid grid-cols-1 gap-3.5 p-4 md:grid-cols-2 lg:grid-cols-3">
+                            {renderContentHookCard(vid.job, vid.clip)}
+                            {vid.filteredShots.map((item) => {
+                              const { job, profile, clip, shot, status, key } = item;
+                              const meta = SEMAPHORE_META[status];
+                              const isDrag = dragKey === key;
+                              const isBusy = busyKey === key;
+                              const hasMedia = shotHasAssignedMedia(shot);
+                              const profImgs = [...(profile?.custom_images || []), ...(job.episode_images || [])];
 
-                            return (
-                              <article
-                                key={key}
-                                className="flex flex-col justify-between gap-2.5 rounded-lg border p-3.5 text-xs transition"
-                                style={{
-                                  borderColor: isDrag ? "var(--accent)" : meta.border,
-                                  backgroundColor: meta.cardBg,
-                                }}
-                              >
-                                {/* Card Top: Status + Exact Visual Suggestion (NO video title / project name here) */}
-                                <div className="space-y-2">
-                                  <div className="flex items-center justify-between gap-2">
-                                    <div className="flex items-center gap-2">
-                                      <input
-                                        type="checkbox"
-                                        aria-label={`Seleccionar escena ${shot.id}`}
-                                        checked={selectedShotKeys.has(key)}
-                                        onChange={() => toggleShotSelected(key)}
-                                        className="h-3.5 w-3.5 cursor-pointer"
-                                      />
-                                      <span
-                                        className="inline-flex items-center gap-1.5 rounded px-2 py-0.5 text-[10px] font-bold"
-                                        style={{ backgroundColor: meta.bg, color: meta.text }}
-                                      >
-                                        <StatusDot color={meta.color} />
-                                        {meta.label}
-                                      </span>
+                              return (
+                                <article
+                                  key={key}
+                                  className="flex flex-col justify-between gap-2.5 rounded-lg border p-3.5 text-xs transition"
+                                  style={{
+                                    borderColor: isDrag ? "var(--accent)" : meta.border,
+                                    backgroundColor: meta.cardBg,
+                                  }}
+                                >
+                                  {/* Card Top: Status + Exact Visual Suggestion (NO video title / project name here) */}
+                                  <div className="space-y-2">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-2">
+                                        <input
+                                          type="checkbox"
+                                          aria-label={`Seleccionar escena ${shot.id}`}
+                                          checked={selectedShotKeys.has(key)}
+                                          onChange={() => toggleShotSelected(key)}
+                                          className="h-3.5 w-3.5 cursor-pointer"
+                                        />
+                                        <span
+                                          className="inline-flex items-center gap-1.5 rounded px-2 py-0.5 text-[10px] font-bold"
+                                          style={{ backgroundColor: meta.bg, color: meta.text }}
+                                        >
+                                          <StatusDot color={meta.color} />
+                                          {status === "red" && hasMedia ? "Revisar fallo" : meta.label}
+                                        </span>
                                       {shot.pacing_tier && (
                                         <span
                                           className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold"
@@ -2405,9 +3079,9 @@ export function ReviewInboxPage({
                                   </div>
                                 </div>
 
-                                {/* Dropzone / Current Preview (accepts PC files + right-hand bank items) */}
-                                <label
-                                  onDragOver={(e: DragEvent<HTMLLabelElement>) => {
+                                {/* Dropzone / Current WYSIWYG Preview (accepts PC files + right-hand bank items) */}
+                                <div
+                                  onDragOver={(e: DragEvent<HTMLDivElement>) => {
                                     e.preventDefault();
                                     setDragKey(key);
                                   }}
@@ -2415,78 +3089,62 @@ export function ReviewInboxPage({
                                     if (dragKey === key) setDragKey(null);
                                   }}
                                   onDrop={(e) => handleDropOnShot(e, job, clip, shot)}
-                                  className="relative flex h-36 cursor-pointer flex-col items-center justify-center overflow-hidden rounded-lg border-2 border-dashed text-center transition"
+                                  className="relative flex h-40 flex-col items-center justify-center overflow-hidden rounded-lg border-2 border-dashed text-center transition"
                                   style={{
                                     borderColor: isDrag ? "var(--accent)" : meta.border,
                                     backgroundColor: isDrag ? "var(--accent-soft)" : "var(--bg-surface)",
                                   }}
                                 >
-                                  <input
-                                    type="file"
-                                    accept={IMG_ACCEPT}
-                                    className="sr-only"
-                                    onChange={(e) => {
-                                      handleUploadImageForShot(job, clip, shot, e.target.files?.[0]);
-                                      e.target.value = "";
-                                    }}
-                                  />
                                   {isBusy ? (
                                     <span className="font-semibold" style={{ color: "var(--accent)" }}>
-                                      Aplicando imagen...
+                                      Aplicando recurso...
                                     </span>
-                                  ) : previewSrc ? (
-                                    <>
-                                      {isVideoShot(shot) ? (
-                                        <video
-                                          src={previewSrc}
-                                          controls
-                                          muted
-                                          loop
-                                          playsInline
-                                          autoPlay
-                                          onClick={(e) => e.stopPropagation()}
-                                          className="h-full w-full object-cover"
-                                        />
-                                      ) : (
-                                        <img
-                                          src={previewSrc}
-                                          alt={shot.id}
-                                          title="Clic para ampliar y editar la imagen"
-                                          onClick={(e) => {
-                                            e.preventDefault();
-                                            e.stopPropagation();
-                                            setEditTarget({ jobId: job.job_id, clipId: clip.id, shotId: shot.id });
-                                          }}
-                                          className="h-full w-full cursor-zoom-in object-cover"
-                                        />
-                                      )}
-                                      {isVideoShot(shot) && (
-                                        <span className="pointer-events-none absolute top-1.5 left-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-amber-300">
-                                          VÍDEO
-                                        </span>
-                                      )}
-                                      <span className="pointer-events-none absolute right-1.5 bottom-1.5 rounded bg-black/75 px-2 py-0.5 text-[10px] font-semibold text-white">
-                                        {isVideoShot(shot)
-                                          ? "Vídeo de stock · Arrastra para reemplazar"
-                                          : "Clic: editar · Arrastra para cambiar"}
-                                      </span>
-                                    </>
+                                  ) : hasMedia ? (
+                                    renderShotVisualCanvas({
+                                      job,
+                                      clip,
+                                      shot,
+                                      profile,
+                                      onImageClick: () =>
+                                        setEditTarget({ jobId: job.job_id, clipId: clip.id, shotId: shot.id }),
+                                    })
                                   ) : (
-                                    <div className="px-3">
+                                    <label className="flex h-full w-full cursor-pointer flex-col items-center justify-center px-3">
+                                      <input
+                                        type="file"
+                                        accept={SHOT_MEDIA_ACCEPT}
+                                        className="sr-only"
+                                        onChange={(e) => {
+                                          handleUploadImageForShot(job, clip, shot, e.target.files?.[0]);
+                                          e.target.value = "";
+                                        }}
+                                      />
                                       <UploadCloud className="mx-auto h-6 w-6" style={{ color: "var(--danger)" }} />
                                       <p className="mt-1 font-bold" style={{ color: "var(--ink-primary)" }}>
-                                        Arrastra una foto
+                                        Arrastra foto o vídeo
                                       </p>
                                       <p className="text-[10px]" style={{ color: "var(--ink-secondary)" }}>
                                         del banco derecho o de tu PC
                                       </p>
-                                    </div>
+                                    </label>
                                   )}
-                                </label>
+                                </div>
 
                                 {/* Card Actions */}
                                 <div className="space-y-1.5">
                                   <div className="flex flex-wrap items-center gap-1.5">
+                                    <label className="studio-btn-secondary inline-flex cursor-pointer items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-semibold">
+                                      <ImagePlus className="h-3 w-3" /> Subir
+                                      <input
+                                        type="file"
+                                        accept={SHOT_MEDIA_ACCEPT}
+                                        className="sr-only"
+                                        onChange={(e) => {
+                                          handleUploadImageForShot(job, clip, shot, e.target.files?.[0]);
+                                          e.target.value = "";
+                                        }}
+                                      />
+                                    </label>
                                     <button
                                       type="button"
                                       onClick={() => openStockSearchModal(job, clip, shot)}
@@ -2501,10 +3159,11 @@ export function ReviewInboxPage({
                                     >
                                       <Wand2 className="h-3 w-3" /> Generar IA
                                     </button>
-                                    {status === "yellow" && (
+                                    {hasMedia && (status === "yellow" || status === "red") && (
                                       <button
                                         type="button"
                                         onClick={() => handleApproveYellowShot(job, clip, shot)}
+                                        title="Validar este recurso en verde"
                                         className="studio-btn-primary inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold"
                                       >
                                         <Check className="h-3 w-3" /> OK
@@ -2540,11 +3199,13 @@ export function ReviewInboxPage({
                                     </select>
                                   )}
                                 </div>
+                                {renderShotPresentationEditor(job, clip, shot, true)}
                                 {renderAiDecisionDropdown(shot, status)}
                               </article>
                             );
                           })}
-                        </div>
+                          </div>
+                        </>
                       )}
                     </section>
                   );
@@ -2578,7 +3239,7 @@ export function ReviewInboxPage({
                   >
                     {pendingVideos.map((v) => (
                       <option key={v.vKey} value={v.vKey}>
-                        [{v.profile?.name || v.job.profile_id}] {v.clip.metadata.titles?.[0] || v.job.episode_name} — Vacíos {v.redCount} · Revisar {v.yellowCount} · OK {v.greenCount}
+                        [{v.profile?.name || v.job.profile_id}] {v.clip.metadata.titles?.[0] || v.job.episode_name} — Pend. {v.redCount} · Revisar {v.yellowCount} · OK {v.greenCount}
                       </option>
                     ))}
                   </select>
@@ -2633,12 +3294,16 @@ export function ReviewInboxPage({
                   >
                     <Play className="h-3.5 w-3.5" />
                     {activeVideoEntry.redCount > 0
-                      ? `Faltan ${activeVideoEntry.redCount} huecos`
+                      ? `Faltan ${activeVideoEntry.redCount} pendientes`
                       : !isClipHookReady(activeVideoEntry.clip)
                         ? "Completa el gancho"
                         : "Renderizar este vídeo"}
                   </button>
                 </div>
+              </div>
+
+              <div className="studio-card overflow-hidden">
+                {renderClipEditingSummary(activeVideoEntry.job, activeVideoEntry.clip)}
               </div>
 
               <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
@@ -2679,17 +3344,16 @@ export function ReviewInboxPage({
                     const meta = SEMAPHORE_META[st];
                     const isSel = currentShotInPreview?.id === sh.id;
                     const sKey = `${activeVideoEntry.job.job_id}::${activeVideoEntry.clip.id}::${sh.id}`;
-                    const hasMedia =
-                      sh.source_type !== "manual_empty" &&
-                      (sh.local_media_path || sh.custom_image_filename);
-                    const thumbSrc = hasMedia
-                      ? api.shotPreviewUrl(
-                          activeVideoEntry.job.job_id,
-                          activeVideoEntry.clip.id,
-                          sh.id,
-                          activeVideoEntry.job.updated_at,
-                        )
-                      : null;
+                    const hasMedia = shotHasAssignedMedia(sh);
+                    const thumbSrc =
+                      hasMedia && sh.source_type !== "title_card" && sh.source_type !== "quote_card"
+                        ? api.shotPreviewUrl(
+                            activeVideoEntry.job.job_id,
+                            activeVideoEntry.clip.id,
+                            sh.id,
+                            activeVideoEntry.job.updated_at,
+                          )
+                        : null;
 
                     return (
                       <div
@@ -2779,10 +3443,10 @@ export function ReviewInboxPage({
 
                               <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                                 <label className="studio-btn-secondary inline-flex cursor-pointer items-center gap-1 px-2 py-1 text-[11px] font-semibold">
-                                  <ImagePlus className="h-3 w-3" /> Foto
+                                  <ImagePlus className="h-3 w-3" /> Subir
                                   <input
                                     type="file"
-                                    accept={IMG_ACCEPT}
+                                    accept={SHOT_MEDIA_ACCEPT}
                                     className="sr-only"
                                     onChange={(e) => {
                                       handleUploadImageForShot(
@@ -2809,7 +3473,7 @@ export function ReviewInboxPage({
                                 >
                                   <Wand2 className="h-3 w-3" /> IA
                                 </button>
-                                {st === "yellow" && (
+                                {hasMedia && (st === "yellow" || st === "red") && (
                                   <button
                                     type="button"
                                     onClick={() => handleApproveYellowShot(activeVideoEntry.job, activeVideoEntry.clip, sh)}
@@ -2819,6 +3483,33 @@ export function ReviewInboxPage({
                                   </button>
                                 )}
                               </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                              {sh.composition_layout && sh.composition_layout !== "fullscreen" && (
+                                <span
+                                  className="rounded px-1.5 py-0.5 font-semibold"
+                                  style={{ backgroundColor: "rgba(56,189,248,0.16)", color: "#7dd3fc" }}
+                                >
+                                  {sh.composition_layout === "split_dual" ? "🖼️ Doble" : "✨ Fondo vivo"}
+                                </span>
+                              )}
+                              {sh.end_callout_value && (
+                                <span
+                                  className="rounded px-1.5 py-0.5 font-semibold"
+                                  style={{ backgroundColor: "rgba(234,179,8,0.16)", color: "#fde047" }}
+                                >
+                                  📊 {sh.end_callout_value}
+                                </span>
+                              )}
+                              {sh.transition_style && sh.transition_style !== "cut" && (
+                                <span
+                                  className="rounded px-1.5 py-0.5 font-semibold"
+                                  style={{ backgroundColor: "rgba(255,255,255,0.08)", color: "var(--ink-secondary)" }}
+                                >
+                                  🎬 {TRANSITION_LABELS[sh.transition_style] || sh.transition_style}
+                                </span>
+                              )}
                             </div>
 
                             <div className="font-bold leading-snug" style={{ color: "var(--ink-primary)" }}>
@@ -2914,42 +3605,25 @@ export function ReviewInboxPage({
                           maxWidth: activeVideoEntry.clip.aspect_ratio === "9:16" ? "15rem" : "100%",
                         }}
                       >
-                        {currentShotInPreview &&
-                        currentShotInPreview.source_type !== "manual_empty" &&
-                        (currentShotInPreview.local_media_path || currentShotInPreview.custom_image_filename) ? (
-                          isVideoShot(currentShotInPreview) ? (
-                            <video
-                              key={currentShotInPreview.id + activeVideoEntry.job.updated_at}
-                              src={api.shotPreviewUrl(
-                                activeVideoEntry.job.job_id,
-                                activeVideoEntry.clip.id,
-                                currentShotInPreview.id,
-                                activeVideoEntry.job.updated_at,
-                              )}
-                              muted
-                              loop
-                              autoPlay
-                              playsInline
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            <img
-                              key={currentShotInPreview.id + activeVideoEntry.job.updated_at}
-                              src={api.shotPreviewUrl(
-                                activeVideoEntry.job.job_id,
-                                activeVideoEntry.clip.id,
-                                currentShotInPreview.id,
-                                activeVideoEntry.job.updated_at,
-                              )}
-                              alt={currentShotInPreview.id}
-                              className="h-full w-full object-cover transition-transform duration-700"
-                              style={{ transform: prerenderPlaying ? "scale(1.06)" : "scale(1.0)" }}
-                            />
-                          )
+                        {currentShotInPreview && shotHasAssignedMedia(currentShotInPreview) ? (
+                          renderShotVisualCanvas({
+                            job: activeVideoEntry.job,
+                            clip: activeVideoEntry.clip,
+                            shot: currentShotInPreview,
+                            profile: activeVideoEntry.profile,
+                            isLargePreview: true,
+                            isPlayingPreview: prerenderPlaying,
+                            onImageClick: () =>
+                              setEditTarget({
+                                jobId: activeVideoEntry.job.job_id,
+                                clipId: activeVideoEntry.clip.id,
+                                shotId: currentShotInPreview.id,
+                              }),
+                          })
                         ) : (
                           <div className="flex h-full w-full flex-col items-center justify-center p-5 text-center text-xs text-neutral-200">
                             <UploadCloud className="h-8 w-8 text-amber-400" />
-                            <p className="mt-2 text-sm font-extrabold">Añadir imagen</p>
+                            <p className="mt-2 text-sm font-extrabold">Añadir imagen o vídeo</p>
                             {currentShotInPreview && (
                               <p className="mt-1 text-[11px] text-neutral-300">
                                 {shotSuggestionText(currentShotInPreview)}
@@ -2999,9 +3673,7 @@ export function ReviewInboxPage({
                           const cur = shots.find((s) => t >= s.start && t <= s.end);
                           if (cur) {
                             if (selectedShotId !== cur.id) setSelectedShotId(cur.id);
-                            const missing =
-                              cur.source_type === "manual_empty" ||
-                              (!cur.local_media_path && !cur.custom_image_filename);
+                            const missing = !shotHasAssignedMedia(cur);
                             if (
                               missing &&
                               !el.paused &&
@@ -3018,6 +3690,14 @@ export function ReviewInboxPage({
                         className="w-full"
                       />
                     )}
+
+                    {currentShotInPreview &&
+                      renderShotPresentationEditor(
+                        activeVideoEntry.job,
+                        activeVideoEntry.clip,
+                        currentShotInPreview,
+                        false,
+                      )}
 
                     {/* Editable subtitle block below the player for the active/clicked scene */}
                     <div className="studio-card-subtle space-y-2 p-3 text-xs">
@@ -3194,7 +3874,7 @@ export function ReviewInboxPage({
             <div className="font-bold" style={{ color: "var(--ink-primary)" }}>
               {totalRedCount === 0
                 ? "Todos los huecos completados"
-                : `Faltan ${totalRedCount} huecos vacíos`}
+                : `Faltan ${totalRedCount} pendientes por resolver`}
             </div>
             <div className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
               {readyVideosCount} {readyVideosCount === 1 ? "vídeo listo" : "vídeos listos"} de {pendingVideos.length}

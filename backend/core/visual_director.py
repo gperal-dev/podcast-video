@@ -127,7 +127,7 @@ def _group_words_timed_chunks(
 
 
 _COMPARISON_WORDS_RE = re.compile(
-    r"\b(vs|contra|frente\s+a|mientras\s+que|sin\s+embargo|en\s+cambio|pero|diferencia|comparado|supera|superior|peor|mejor)\b",
+    r"\b(vs\.?|contra|frente\s+a|a\s+diferencia\s+de|comparad[oa]s?|combinaci[oó]n\s+entre|en\s+comparaci[oó]n\s+con)\b",
     re.IGNORECASE,
 )
 _DATA_NUMBER_RE = re.compile(

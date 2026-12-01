@@ -199,6 +199,52 @@ def get_shot_preview_media(job_id: str, clip_id: str, shot_id: str) -> FileRespo
     raise HTTPException(status_code=404, detail="Archivo multimedia del plano no encontrado en disco.")
 
 
+@router.get("/shot-secondary-preview/{job_id}/{clip_id}/{shot_id}")
+def get_shot_secondary_preview_media(job_id: str, clip_id: str, shot_id: str) -> FileResponse:
+    """Serve the optional 2nd comparison image assigned to a split_dual StoryboardShot."""
+    settings = get_settings()
+    job_file = (settings.processing_dir / job_id / "job.json").resolve()
+    if not job_file.is_relative_to(settings.processing_dir.resolve()) or not job_file.exists():
+        raise HTTPException(status_code=404, detail="Trabajo no encontrado.")
+    job_data = json.loads(job_file.read_text(encoding="utf-8"))
+    clips = job_data.get("clips") or []
+    clip = next((c for c in clips if c.get("id") == clip_id), None)
+    if not clip or not clip.get("storyboard"):
+        raise HTTPException(status_code=404, detail="Storyboard del clip no encontrado.")
+    shots = clip["storyboard"].get("shots") or []
+    shot = next((s for s in shots if s.get("id") == shot_id), None)
+    if not shot or not shot.get("secondary_media_path"):
+        raise HTTPException(status_code=404, detail="El plano no tiene segunda imagen asignada.")
+    cand = Path(str(shot["secondary_media_path"]))
+    if not cand.exists() or not cand.is_file():
+        raise HTTPException(status_code=404, detail="Segunda imagen no encontrada en disco.")
+    if cand.suffix.lower() in IMAGE_FILE_EXTENSIONS:
+        cand = ensure_browser_previewable_path(
+            cand,
+            settings.processing_dir / "_thumb_cache",
+            ffmpeg_path=settings.ffmpeg_path,
+        )
+    return FileResponse(cand, headers={"Cache-Control": "no-cache"})
+
+
+@router.get("/clip-backdrop/{job_id}/{clip_id}")
+def get_clip_living_backdrop(job_id: str, clip_id: str) -> FileResponse:
+    """Serve the resolved living_backdrop_path image for a clip inside Review Inbox WYSIWYG preview."""
+    settings = get_settings()
+    job_file = (settings.processing_dir / job_id / "job.json").resolve()
+    if not job_file.is_relative_to(settings.processing_dir.resolve()) or not job_file.exists():
+        raise HTTPException(status_code=404, detail="Trabajo no encontrado.")
+    job_data = json.loads(job_file.read_text(encoding="utf-8"))
+    clips = job_data.get("clips") or []
+    clip = next((c for c in clips if c.get("id") == clip_id), None)
+    if not clip or not clip.get("living_backdrop_path"):
+        raise HTTPException(status_code=404, detail="El clip no tiene fondo vivo generado.")
+    target = Path(str(clip["living_backdrop_path"])).resolve()
+    if not target.is_relative_to(settings.processing_dir.resolve()) or not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="Fondo vivo no encontrado en disco.")
+    return FileResponse(target, headers={"Cache-Control": "no-cache"})
+
+
 @router.get("/review-pool/{filename:path}")
 def get_review_pool_image(filename: str) -> FileResponse:
     """Serve an image uploaded directly into the global Review Inbox image pool."""

@@ -117,6 +117,31 @@ class AssignShotRequest(BaseModel):
     stock_query: Optional[str] = None
 
 
+class UpdateShotPresentationRequest(BaseModel):
+    composition_layout: Optional[Literal["fullscreen", "framed_backdrop", "split_dual"]] = None
+    transition_style: Optional[str] = None
+    secondary_media_path: Optional[str] = None
+    primary_label: Optional[str] = None
+    secondary_label: Optional[str] = None
+    end_callout_label: Optional[str] = None
+    end_callout_value: Optional[str] = None
+    card_title: Optional[str] = None
+    card_subtitle: Optional[str] = None
+
+
+_VIDEO_UPLOAD_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".m4v"}
+_ALLOWED_TRANSITION_STYLES = {
+    "cut",
+    "fade",
+    "dissolve",
+    "fadeblack",
+    "smoothleft",
+    "smoothright",
+    "wipeleft",
+    "wiperight",
+}
+
+
 class GenerateShotAIRequest(BaseModel):
     prompt: Optional[str] = None
     preview_filename: Optional[str] = None
@@ -951,11 +976,35 @@ async def upload_shot_image(
     jm = _jm(request)
     job, clip, shot = _find_job_clip_shot(jm, job_id, clip_id, shot_id)
     ext = Path(file.filename or "imagen.png").suffix.lower()
-    if ext not in IMAGE_FILE_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="Formato de imagen no soportado.")
+    is_video = ext in _VIDEO_UPLOAD_EXTENSIONS
+    if not is_video and ext not in IMAGE_FILE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Formato de imagen o vídeo no soportado.")
 
     ep_dir = jm.episode_images_dir(job.job_id)
     raw_bytes = await file.read()
+    if is_video:
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = f"shot_{slugify(shot_id)}_{uuid.uuid4().hex[:6]}{ext}"
+        dest = ep_dir / safe_name
+        dest.write_bytes(raw_bytes)
+        vid_title = Path(file.filename or safe_name).stem
+        shot.source_type = "stock_video"
+        shot.custom_image_id = None
+        shot.custom_image_filename = None
+        shot.display_mode = "fullscreen_zoom"
+        shot.composition_layout = "fullscreen"
+        shot.secondary_media_path = None
+        shot.local_media_path = str(dest.resolve())
+        shot.stock_asset_id = None
+        shot.review_status = "green"
+        shot.verification_status = "verified"
+        shot.verification_score = 1.0
+        shot.verification_note = ""
+        shot.review_note = f"Vídeo subido: {vid_title}"
+        jm._append_log(job, f"[{clip.id}/{shot.id}] Vídeo subido en Bandeja de Revisión: {vid_title}.")
+        jm._save_job(job)
+        return job.model_dump(mode="json")
+
     try:
         dest = normalize_uploaded_image(
             raw_bytes,
@@ -987,8 +1036,45 @@ async def upload_shot_image(
     shot.local_media_path = str(dest.resolve())
     shot.stock_asset_id = None
     shot.review_status = "green"
+    shot.verification_status = "verified"
+    shot.verification_score = 1.0
+    shot.verification_note = ""
     shot.review_note = f"Imagen subida: {img_title}"
     jm._append_log(job, f"[{clip.id}/{shot.id}] Imagen subida en Bandeja de Revisión: {img_title}.")
+    jm._save_job(job)
+    return job.model_dump(mode="json")
+
+
+@router.post("/jobs/{job_id}/clips/{clip_id}/shots/{shot_id}/upload-secondary-image")
+async def upload_shot_secondary_image(
+    request: Request,
+    job_id: str,
+    clip_id: str,
+    shot_id: str,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    jm = _jm(request)
+    job, clip, shot = _find_job_clip_shot(jm, job_id, clip_id, shot_id)
+    ext = Path(file.filename or "imagen.png").suffix.lower()
+    if ext not in IMAGE_FILE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="La segunda imagen de comparación debe ser una imagen válida.")
+
+    ep_dir = jm.episode_images_dir(job.job_id)
+    raw_bytes = await file.read()
+    try:
+        dest = normalize_uploaded_image(
+            raw_bytes,
+            file.filename or "imagen2.png",
+            ep_dir,
+            f"shot_{slugify(shot_id)}_sec_{uuid.uuid4().hex[:6]}",
+            ffmpeg_path=jm.settings.ffmpeg_path,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    shot.secondary_media_path = str(dest.resolve())
+    shot.composition_layout = "split_dual"
+    jm._append_log(job, f"[{clip.id}/{shot.id}] Segunda imagen de comparación subida.")
     jm._save_job(job)
     return job.model_dump(mode="json")
 
@@ -1009,6 +1095,9 @@ def assign_shot_asset(
         if shot.source_type == "manual_empty":
             raise HTTPException(status_code=400, detail="No puedes validar un hueco vacío sin imagen.")
         shot.review_status = "green"
+        shot.verification_status = "verified"
+        shot.verification_score = max(float(getattr(shot, "verification_score", 0.0) or 0.0), 0.9)
+        shot.verification_note = ""
         shot.review_note = "Validado por el usuario"
         jm._save_job(job)
         return job.model_dump(mode="json")
@@ -1026,6 +1115,9 @@ def assign_shot_asset(
         shot.local_media_path = str(resolved) if resolved else None
         shot.stock_asset_id = None
         shot.review_status = "green"
+        shot.verification_status = "verified"
+        shot.verification_score = 1.0
+        shot.verification_note = ""
         shot.review_note = f"Imagen propia: {img.title}"
         jm._save_job(job)
         return job.model_dump(mode="json")
@@ -1052,7 +1144,12 @@ def assign_shot_asset(
             shot.source_type = "stock_photo"
         else:
             shot.source_type = "stock_video"
+            shot.composition_layout = "fullscreen"
+            shot.secondary_media_path = None
         shot.review_status = "green"
+        shot.verification_status = "verified"
+        shot.verification_score = 1.0
+        shot.verification_note = ""
         shot.review_note = f"Stock elegido ({(audit_info or {}).get('provider', actual_t)})"
         if audit_info:
             clip.visual_credits_audit = [
@@ -1062,6 +1159,59 @@ def assign_shot_asset(
         return job.model_dump(mode="json")
 
     raise HTTPException(status_code=400, detail="Debes indicar una acción válida para el plano.")
+
+
+@router.patch("/jobs/{job_id}/clips/{clip_id}/shots/{shot_id}/presentation")
+def update_shot_presentation(
+    request: Request,
+    job_id: str,
+    clip_id: str,
+    shot_id: str,
+    body: UpdateShotPresentationRequest,
+) -> dict[str, Any]:
+    jm = _jm(request)
+    job, clip, shot = _find_job_clip_shot(jm, job_id, clip_id, shot_id)
+
+    if body.composition_layout is not None:
+        shot.composition_layout = body.composition_layout
+        if body.composition_layout == "fullscreen":
+            shot.secondary_media_path = None
+            shot.primary_label = ""
+            shot.secondary_label = ""
+
+    if body.transition_style is not None:
+        tr = body.transition_style.strip().lower()
+        if tr not in _ALLOWED_TRANSITION_STYLES:
+            raise HTTPException(status_code=400, detail="Estilo de transición no válido.")
+        shot.transition_style = tr
+
+    if body.secondary_media_path is not None:
+        raw_sec = body.secondary_media_path.strip()
+        if not raw_sec:
+            shot.secondary_media_path = None
+            if shot.composition_layout == "split_dual":
+                shot.composition_layout = "fullscreen"
+        else:
+            sec_target = _resolve_allowed_image_path(request, jm, raw_sec)
+            shot.secondary_media_path = str(sec_target)
+            if shot.composition_layout != "split_dual":
+                shot.composition_layout = "split_dual"
+
+    if body.primary_label is not None:
+        shot.primary_label = body.primary_label.strip()[:24]
+    if body.secondary_label is not None:
+        shot.secondary_label = body.secondary_label.strip()[:24]
+    if body.end_callout_label is not None:
+        shot.end_callout_label = body.end_callout_label.strip()[:24]
+    if body.end_callout_value is not None:
+        shot.end_callout_value = body.end_callout_value.strip()[:24]
+    if body.card_title is not None:
+        shot.card_title = body.card_title.strip()[:120]
+    if body.card_subtitle is not None:
+        shot.card_subtitle = body.card_subtitle.strip()[:180]
+
+    jm._save_job(job)
+    return job.model_dump(mode="json")
 
 
 @router.post("/jobs/{job_id}/clips/{clip_id}/shots/{shot_id}/generate-ai")
@@ -2117,6 +2267,9 @@ def assign_shot_from_path(
     shot.local_media_path = str(target)
     shot.stock_asset_id = None
     shot.review_status = "green"
+    shot.verification_status = "verified"
+    shot.verification_score = 1.0
+    shot.verification_note = ""
     shot.review_note = f"Asignada desde banco ({label})"
     jm._append_log(job, f"[{clip.id}/{shot.id}] Imagen asignada desde banco: {label}.")
     jm._save_job(job)

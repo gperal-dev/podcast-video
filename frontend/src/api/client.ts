@@ -395,6 +395,14 @@ export const api = {
     const base = `/api/media/shot-preview/${encodeURIComponent(jobId)}/${encodeURIComponent(clipId)}/${encodeURIComponent(shotId)}`;
     return rev !== undefined ? `${base}?v=${encodeURIComponent(String(rev))}` : base;
   },
+  shotSecondaryPreviewUrl: (jobId: string, clipId: string, shotId: string, rev?: string | number) => {
+    const base = `/api/media/shot-secondary-preview/${encodeURIComponent(jobId)}/${encodeURIComponent(clipId)}/${encodeURIComponent(shotId)}`;
+    return rev !== undefined ? `${base}?v=${encodeURIComponent(String(rev))}` : base;
+  },
+  clipBackdropUrl: (jobId: string, clipId: string, rev?: string | number) => {
+    const base = `/api/media/clip-backdrop/${encodeURIComponent(jobId)}/${encodeURIComponent(clipId)}`;
+    return rev !== undefined ? `${base}?v=${encodeURIComponent(String(rev))}` : base;
+  },
   uploadShotImage: (jobId: string, clipId: string, shotId: string, file: File) => {
     const fd = new FormData();
     fd.append("file", file);
@@ -403,6 +411,38 @@ export const api = {
       { method: "POST", body: fd },
     );
   },
+  uploadShotSecondaryImage: (jobId: string, clipId: string, shotId: string, file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return jsonReq<JobState>(
+      `/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(clipId)}/shots/${encodeURIComponent(shotId)}/upload-secondary-image`,
+      { method: "POST", body: fd },
+    );
+  },
+  updateShotPresentation: (
+    jobId: string,
+    clipId: string,
+    shotId: string,
+    payload: {
+      composition_layout?: "fullscreen" | "framed_backdrop" | "split_dual";
+      transition_style?: string;
+      secondary_media_path?: string;
+      primary_label?: string;
+      secondary_label?: string;
+      end_callout_label?: string;
+      end_callout_value?: string;
+      card_title?: string;
+      card_subtitle?: string;
+    },
+  ) =>
+    jsonReq<JobState>(
+      `/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(clipId)}/shots/${encodeURIComponent(shotId)}/presentation`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
   editShotImage: (
     jobId: string,
     clipId: string,

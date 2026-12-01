@@ -526,3 +526,306 @@ def test_regressed_style_anecdote_duplicate_split_and_neutral_mixed(tmp_path: Pa
     beats = _segment_narrative_visual_beats(words, visual_bible={}, is_short=False, preset="fast")
     assert all((b["end"] - b["start"]) <= 9.8 for b in beats)
 
+
+def test_strict_comparison_and_mixed_ambient_verifier(tmp_path: Path) -> None:
+    from backend.core.visual_director import _segment_narrative_visual_beats
+    from backend.core.visual_verifier import verify_storyboard_screen_alignment
+    from backend.models.job import WordTimestamp
+
+    # 1) "Pero retrocedamos a 1990..." must NOT become a comparison beat
+    phrase_tokens = ["Pero", "retrocedamos", "a", "1990,", "cuando", "comenzó", "el", "programa", "del", "J-10."]
+    words = [
+        WordTimestamp(word=w, start=round(i * 0.4, 2), end=round((i + 1) * 0.4, 2))
+        for i, w in enumerate(phrase_tokens)
+    ]
+    beats = _segment_narrative_visual_beats(words, visual_bible={}, is_short=False, preset="balanced")
+    assert beats
+    assert all(b.get("beat_intent") != "comparison" for b in beats)
+
+    # 2) On >= 6 shot storyboards, split_dual skips unrelated images when entity B is missing
+    img_j10 = tmp_path / "J-10_01.png"
+    img_sala = tmp_path / "SALA_DISENO.png"
+    img_mapa = tmp_path / "MAPA_CHINA.png"
+    img_f16 = tmp_path / "F-16_02.png"
+    for im_path, col in [
+        (img_j10, (40, 80, 140)),
+        (img_sala, (80, 80, 80)),
+        (img_mapa, (50, 120, 70)),
+        (img_f16, (140, 60, 40)),
+    ]:
+        _save_img(im_path, (960, 540), col)
+
+    def _mk_shot(sid: str, idx: int, txt: str, img_p: Path, ents: list[str], intent: str = "context_fill") -> StoryboardShot:
+        return StoryboardShot(
+            id=sid,
+            start=idx * 3.0,
+            end=(idx + 1) * 3.0,
+            source_type="custom_image",
+            local_media_path=str(img_p),
+            spoken_text=txt,
+            key_entities=ents,
+            beat_intent=intent,
+            pacing_tier="medium",
+        )
+
+    shots_no_f16 = [
+        _mk_shot("shot_01", 0, "Contexto inicial del programa.", img_mapa, ["China"]),
+        _mk_shot("shot_02", 1, "Comparado frente al F-16.", img_j10, ["J-10", "F-16"], intent="comparison"),
+        _mk_shot("shot_03", 2, "En la sala de diseño trabajaron duro.", img_sala, ["Sala"]),
+        _mk_shot("shot_04", 3, "El mapa muestra la base aérea.", img_mapa, ["Mapa"]),
+        _mk_shot("shot_05", 4, "La oficina técnica aprobó el plano.", img_sala, ["Diseño"]),
+        _mk_shot("shot_06", 5, "La frontera norte de China.", img_mapa, ["Frontera"]),
+    ]
+    prof = PodcasterProfile(id="p_strict", name="Strict", podcast_name="Strict")
+    clip = _make_clip("full_content", "16:9")
+    sb1 = StoryboardPlan(clip_id=clip.id, aspect_ratio="16:9", duration=18.0, shots=shots_no_f16)
+    style_cfg = resolve_pro_editing_style(prof, {"episode_topic": "Aviación"}, clip)
+    plan_pro_storyboard_enhancements(storyboard=sb1, profile=prof, visual_bible={}, style_cfg=style_cfg, clip=clip)
+    assert sb1.shots[1].composition_layout != "split_dual"
+
+    # Now supply a genuine F-16 image on a non-adjacent shot -> split_dual activates with F-16_02.png
+    shots_with_f16 = [
+        _mk_shot("shot_01", 0, "Contexto inicial del programa.", img_mapa, ["China"]),
+        _mk_shot("shot_02", 1, "Comparado frente al F-16.", img_j10, ["J-10", "F-16"], intent="comparison"),
+        _mk_shot("shot_03", 2, "En la sala de diseño.", img_sala, ["Diseño"]),
+        _mk_shot("shot_04", 3, "El F-16 dominaba los cielos.", img_f16, ["F-16"]),
+        _mk_shot("shot_05", 4, "La oficina técnica aprobó el plano.", img_sala, ["Plano"]),
+        _mk_shot("shot_06", 5, "La frontera norte de China.", img_mapa, ["China"]),
+    ]
+    sb2 = StoryboardPlan(clip_id=clip.id, aspect_ratio="16:9", duration=18.0, shots=shots_with_f16)
+    plan_pro_storyboard_enhancements(storyboard=sb2, profile=prof, visual_bible={}, style_cfg=style_cfg, clip=clip)
+    assert sb2.shots[1].composition_layout == "split_dual"
+    assert sb2.shots[1].secondary_media_path == str(img_f16)
+
+    # 3) Visual verifier in Mixed mode marks stock_video with [AMBIENTE_NEUTRO_MIXTO]
+    #    and never downgrades an existing stock_video to "red"
+    captured_prompts: list[str] = []
+
+    class _FakeVisionLLM:
+        def __init__(self, status_to_return: str, score: float) -> None:
+            self.status_to_return = status_to_return
+            self.score = score
+
+        def chat_vision_json(self, tier, sys_prompt, user_text, image_bytes_list, **kwargs):
+            captured_prompts.append(str(user_text))
+            return {
+                "verdicts": [
+                    {
+                        "slot": 1,
+                        "status": self.status_to_return,
+                        "score": self.score,
+                        "issue": "Resultado simulado.",
+                        "repair_query": "",
+                    }
+                ]
+            }
+
+    mixed_prof = PodcasterProfile(
+        id="p_mix",
+        name="Mix",
+        podcast_name="Mix",
+        image_source_mode="mixed",
+        render_policy="pause_for_review",
+    )
+    stock_shot = StoryboardShot(
+        id="sh_v1",
+        start=0.0,
+        end=4.0,
+        source_type="stock_video",
+        local_media_path=str(img_mapa),
+        spoken_text="Nubes altas al amanecer sobre el horizonte.",
+        review_status="yellow",
+    )
+    sb_v_ok = StoryboardPlan(clip_id="c_v1", aspect_ratio="16:9", duration=4.0, shots=[stock_shot])
+    stats_ok = verify_storyboard_screen_alignment(
+        storyboard=sb_v_ok,
+        profile=mixed_prof,
+        llm=_FakeVisionLLM("verified", 0.88),
+        stock_fetcher=None,
+        settings=get_settings(),
+    )
+    assert any("[AMBIENTE_NEUTRO_MIXTO]" in p for p in captured_prompts)
+    assert stats_ok["verified"] == 1
+    assert sb_v_ok.shots[0].verification_status == "verified"
+
+    stock_shot_fail = stock_shot.model_copy(deep=True)
+    sb_v_fail = StoryboardPlan(clip_id="c_v2", aspect_ratio="16:9", duration=4.0, shots=[stock_shot_fail])
+    stats_fail = verify_storyboard_screen_alignment(
+        storyboard=sb_v_fail,
+        profile=mixed_prof,
+        llm=_FakeVisionLLM("failed", 0.2),
+        stock_fetcher=None,
+        settings=get_settings(),
+    )
+    assert stats_fail["failed"] == 1
+    assert sb_v_fail.shots[0].review_status == "yellow"
+
+
+def test_review_inbox_presentation_video_upload_and_previews(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    import backend.api.routes_media as rm_mod
+    from backend.core.pipeline import JobManager
+    from backend.main import app
+    from backend.models.job import JobState
+
+    cfg = get_settings().model_copy(
+        update={
+            "base_dir": tmp_path,
+            "profiles_dir": tmp_path / "profiles",
+            "fonts_dir": tmp_path / "profiles" / "_fonts",
+            "input_dir": tmp_path / "input",
+            "processing_dir": tmp_path / "processing",
+            "cache_stock_dir": tmp_path / "cache" / "stock",
+            "output_dir": tmp_path / "output",
+            "openrouter_api_key": "",
+        }
+    )
+    store = ProfileStore(cfg)
+    prof = PodcasterProfile(id="prof_review", name="Profe", podcast_name="Canal Pro")
+    store.save_profile(prof)
+    jm = JobManager(cfg)
+
+    vid_mp4 = tmp_path / "sample_shot.mp4"
+    subprocess.run(
+        [
+            str(cfg.ffmpeg_path),
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=320x180:d=1:r=24",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(vid_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    stock_mp4 = tmp_path / "initial_stock.mp4"
+    stock_mp4.write_bytes(vid_mp4.read_bytes())
+
+    img1 = tmp_path / "img1.png"
+    img2 = tmp_path / "img2.png"
+    backdrop = cfg.processing_dir / "job_rev_test" / "backdrop.png"
+    _save_img(img1, (640, 360), (40, 90, 140))
+    _save_img(img2, (640, 360), (140, 70, 40))
+    _save_img(backdrop, (1280, 720), (15, 25, 45))
+
+    clip = ClipCandidate(
+        id="clip_1",
+        clip_type="full_content",
+        aspect_ratio="16:9",
+        score=90,
+        slug="clip-1",
+        start_sentence_id="S0001",
+        end_sentence_id="S0002",
+        orig_start=0.0,
+        orig_end=8.0,
+        living_backdrop_path=str(backdrop),
+        storyboard=StoryboardPlan(
+            clip_id="clip_1",
+            aspect_ratio="16:9",
+            duration=8.0,
+            shots=[
+                StoryboardShot(
+                    id="shot_01",
+                    start=0.0,
+                    end=4.0,
+                    source_type="stock_video",
+                    local_media_path=str(stock_mp4),
+                    review_status="red",
+                    verification_status="failed",
+                    verification_note="Falso positivo previo",
+                ),
+                StoryboardShot(
+                    id="shot_02",
+                    start=4.0,
+                    end=8.0,
+                    source_type="custom_image",
+                    local_media_path=str(img1),
+                    review_status="green",
+                ),
+            ],
+        ),
+    )
+    job = JobState(
+        job_id="job_rev_test",
+        profile_id="prof_review",
+        episode_name="Episodio Test",
+        project_type="content_creation",
+        source_audio_path=str(tmp_path / "ep.mp3"),
+        status="awaiting_review",
+        clips=[clip],
+    )
+    jm._save_job(job)
+
+    monkeypatch.setattr(rm_mod, "get_settings", lambda: cfg)
+    old_jm = getattr(app.state, "job_manager", None)
+    old_settings = getattr(app.state, "settings", None)
+    with TestClient(app) as client:
+        app.state.job_manager = jm
+        app.state.settings = cfg
+        try:
+            # 1) 1-click approve clears red + stale verification failure
+            r_ok = client.post(
+                "/api/jobs/job_rev_test/clips/clip_1/shots/shot_01/assign",
+                json={"approve_current": True},
+            )
+            assert r_ok.status_code == 200
+            sh1 = r_ok.json()["clips"][0]["storyboard"]["shots"][0]
+            assert sh1["review_status"] == "green"
+            assert sh1["verification_status"] == "verified"
+            assert sh1["verification_note"] == ""
+
+            # 2) Upload local .mp4 video to shot_01 & stream preview
+            r_vid = client.post(
+                "/api/jobs/job_rev_test/clips/clip_1/shots/shot_01/upload-image",
+                files={"file": ("nuevo.mp4", vid_mp4.read_bytes(), "video/mp4")},
+            )
+            assert r_vid.status_code == 200
+            sh1_vid = r_vid.json()["clips"][0]["storyboard"]["shots"][0]
+            assert sh1_vid["source_type"] == "stock_video"
+            assert sh1_vid["review_status"] == "green"
+            assert sh1_vid["verification_status"] == "verified"
+            assert client.get("/api/media/shot-preview/job_rev_test/clip_1/shot_01").status_code == 200
+
+            # 3) Upload 2nd comparison image -> split_dual & stream secondary preview
+            r_sec = client.post(
+                "/api/jobs/job_rev_test/clips/clip_1/shots/shot_02/upload-secondary-image",
+                files={"file": ("comp.png", img2.read_bytes(), "image/png")},
+            )
+            assert r_sec.status_code == 200
+            sh2_sec = r_sec.json()["clips"][0]["storyboard"]["shots"][1]
+            assert sh2_sec["composition_layout"] == "split_dual"
+            assert Path(sh2_sec["secondary_media_path"]).exists()
+            assert client.get("/api/media/shot-secondary-preview/job_rev_test/clip_1/shot_02").status_code == 200
+
+            # 4) Patch presentation parameters & verify backdrop endpoint
+            r_pres = client.patch(
+                "/api/jobs/job_rev_test/clips/clip_1/shots/shot_02/presentation",
+                json={
+                    "composition_layout": "framed_backdrop",
+                    "transition_style": "dissolve",
+                    "end_callout_label": "AÑO",
+                    "end_callout_value": "1998",
+                    "primary_label": "J-10A",
+                    "secondary_label": "F-16",
+                },
+            )
+            assert r_pres.status_code == 200
+            sh2_pres = r_pres.json()["clips"][0]["storyboard"]["shots"][1]
+            assert sh2_pres["composition_layout"] == "framed_backdrop"
+            assert sh2_pres["transition_style"] == "dissolve"
+            assert sh2_pres["end_callout_label"] == "AÑO"
+            assert sh2_pres["end_callout_value"] == "1998"
+            assert client.get("/api/media/clip-backdrop/job_rev_test/clip_1").status_code == 200
+        finally:
+            if old_jm is not None:
+                app.state.job_manager = old_jm
+            if old_settings is not None:
+                app.state.settings = old_settings
+
+
