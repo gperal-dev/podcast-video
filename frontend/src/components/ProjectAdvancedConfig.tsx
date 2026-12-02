@@ -1,5 +1,5 @@
-import { useEffect, useState, type DragEvent } from "react";
-import { ImagePlus, Music, Plus, ShieldAlert, Trash2, Type, Volume2, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Music, ShieldAlert, Trash2, Type, Volume2, X } from "lucide-react";
 import { api } from "../api/client";
 import { SubtitlePreview } from "./SubtitlePreview";
 import {
@@ -7,12 +7,9 @@ import {
   INTRO_HOOK_TEMPLATES,
   PRO_EDITING_STYLE_OPTIONS,
   VISUAL_PACE_OPTIONS,
-  type AIImagePreviewResponse,
   type AspectRatio,
   type ContentAspectMode,
   type FontItem,
-  type ImageDisplayMode,
-  type ImagePriority,
   type IntroCurtainBgMode,
   type IntroCurtainConfig,
   type IntroCurtainDisplayMode,
@@ -107,18 +104,6 @@ export function ProjectAdvancedConfig({
   const [fonts, setFonts] = useState<FontItem[]>([]);
   const [newWord, setNewWord] = useState("");
   const [newBadStock, setNewBadStock] = useState("");
-  const [imgDrag, setImgDrag] = useState(false);
-
-  const [aiPrompt, setAiPrompt] = useState("");
-  const [aiAspect, setAiAspect] = useState<AspectRatio>("9:16");
-  const [aiGenerating, setAiGenerating] = useState(false);
-  const [aiError, setAiError] = useState<string | null>(null);
-  const [aiPreview, setAiPreview] = useState<AIImagePreviewResponse | null>(null);
-  const [aiTitle, setAiTitle] = useState("");
-  const [aiUsage, setAiUsage] = useState("");
-  const [aiPriority, setAiPriority] = useState<ImagePriority>("alta");
-  const [aiMode, setAiMode] = useState<ImageDisplayMode>("fullscreen_zoom");
-  const [aiSaving, setAiSaving] = useState(false);
 
   const [ttsCatalog, setTtsCatalog] = useState<TTSVoiceCatalog | null>(null);
   const [sampleText, setSampleText] = useState("¿Sabías este dato sorprendente? Quédate, porque lo que vas a escuchar cambia todo.");
@@ -176,41 +161,22 @@ export function ProjectAdvancedConfig({
     setNewWord("");
   };
 
-  const handleUploadImages = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const base = await resolvePersistedId();
-    let latest = base;
-    for (const file of Array.from(files)) {
-      latest = await api.uploadProfileImage(base.id, file, {
-        title: file.name.replace(/\.[^/.]+$/, ""),
-        usage_instructions: "",
-        priority: "alta",
-        display_mode: "fullscreen_zoom",
-      });
-    }
-    onChange(structuredClone(latest));
-    onProfilePersisted?.(latest);
-    onAnnounce("Imágenes añadidas al proyecto.");
-  };
-
-  const handleDropImages = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setImgDrag(false);
-    handleUploadImages(e.dataTransfer.files).catch(() => {});
-  };
+  const visualMode = draft.image_source_mode || "stock_auto";
+  const showStockSettings = visualMode === "stock_auto" || visualMode === "mixed";
+  const showFolderFallback = visualMode === "my_folder";
 
   const tabs: [AdvTab, string][] = isContentCreation
     ? [
-        ["subtitles", "Subtítulos y estilo"],
+        ["subtitles", "Subtítulos"],
         ["audio", "Audio y censura"],
-        ["images", `Imágenes y stock (${draft.custom_images.length})`],
+        ["images", "Estilo y stock"],
       ]
     : [
-        ["durations", "Duración y cuotas"],
-        ["subtitles", "Subtítulos y estilo"],
+        ["durations", "Ritmo y duración"],
+        ["subtitles", "Subtítulos"],
         ["curtains", "Cortinillas y voz IA"],
         ["audio", "Audio y censura"],
-        ["images", `Imágenes y stock (${draft.custom_images.length})`],
+        ["images", "Estilo y stock"],
       ];
 
   useEffect(() => {
@@ -516,10 +482,149 @@ export function ProjectAdvancedConfig({
               </div>
             </div>
           </div>
+
+          <div className="space-y-3 border-t pt-4 lg:col-span-2" style={{ borderColor: "var(--border-subtle)" }}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold" style={{ color: "var(--ink-primary)" }}>
+                  Ritmo visual de escenas y fotografía
+                </h3>
+                <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  Elige la cadencia general; el corte siempre respeta el final natural de cada frase.
+                </p>
+              </div>
+              <label className="flex cursor-pointer items-center gap-2 text-xs font-medium" style={{ color: "var(--ink-primary)" }}>
+                <input
+                  type="checkbox"
+                  checked={draft.visual.dynamic_narrative_pacing ?? true}
+                  onChange={(e) =>
+                    onChange({
+                      ...draft,
+                      visual: { ...draft.visual, dynamic_narrative_pacing: e.target.checked },
+                    })
+                  }
+                  className="h-4 w-4"
+                />
+                Ritmo narrativo dinámico
+              </label>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              {VISUAL_PACE_OPTIONS.map((opt) => {
+                const inferredPreset: VisualPacePreset =
+                  draft.visual.visual_pace_preset ||
+                  (draft.visual.long_cut_max_sec <= 5.2
+                    ? "ultra_fast"
+                    : draft.visual.long_cut_max_sec <= 7.5
+                      ? "fast"
+                      : draft.visual.long_cut_max_sec <= 10.5
+                        ? "balanced"
+                        : "relaxed");
+                const active = inferredPreset === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        ...draft,
+                        visual: {
+                          ...draft.visual,
+                          visual_pace_preset: opt.id,
+                          short_cut_min_sec: opt.shortMin,
+                          short_cut_max_sec: opt.shortMax,
+                          long_cut_min_sec: opt.longMin,
+                          long_cut_max_sec: opt.longMax,
+                        },
+                      })
+                    }
+                    className="studio-card flex flex-col items-start gap-0.5 p-2.5 text-left text-xs transition"
+                    style={{
+                      borderWidth: active ? "2px" : "1px",
+                      borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                      backgroundColor: active ? "var(--accent-soft)" : "var(--bg-surface)",
+                    }}
+                  >
+                    <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
+                      {opt.label}
+                    </span>
+                    <span className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                      {opt.desc}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <details className="studio-card-subtle p-3.5 text-xs">
+              <summary className="cursor-pointer font-bold" style={{ color: "var(--ink-primary)" }}>
+                Ajuste fino de tiempos y cortes (segundos exactos)
+              </summary>
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
+                    Cambio de plano Shorts (mín / máx seg)
+                  </span>
+                  <div className="mt-1.5 flex gap-2">
+                    <input
+                      aria-label="Mínimo ritmo Short"
+                      type="number"
+                      step="0.5"
+                      min={1}
+                      value={draft.visual.short_cut_min_sec}
+                      onChange={(e) =>
+                        onChange({ ...draft, visual: { ...draft.visual, short_cut_min_sec: Number(e.target.value) } })
+                      }
+                      className="studio-input w-full px-2.5 py-1.5 tabular-nums"
+                    />
+                    <input
+                      aria-label="Máximo ritmo Short"
+                      type="number"
+                      step="0.5"
+                      min={1.5}
+                      value={draft.visual.short_cut_max_sec}
+                      onChange={(e) =>
+                        onChange({ ...draft, visual: { ...draft.visual, short_cut_max_sec: Number(e.target.value) } })
+                      }
+                      className="studio-input w-full px-2.5 py-1.5 tabular-nums"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
+                    Cambio de plano Largos (mín / máx seg)
+                  </span>
+                  <div className="mt-1.5 flex gap-2">
+                    <input
+                      aria-label="Mínimo ritmo Largo"
+                      type="number"
+                      step="0.5"
+                      min={2}
+                      value={draft.visual.long_cut_min_sec}
+                      onChange={(e) =>
+                        onChange({ ...draft, visual: { ...draft.visual, long_cut_min_sec: Number(e.target.value) } })
+                      }
+                      className="studio-input w-full px-2.5 py-1.5 tabular-nums"
+                    />
+                    <input
+                      aria-label="Máximo ritmo Largo"
+                      type="number"
+                      step="0.5"
+                      min={3}
+                      value={draft.visual.long_cut_max_sec}
+                      onChange={(e) =>
+                        onChange({ ...draft, visual: { ...draft.visual, long_cut_max_sec: Number(e.target.value) } })
+                      }
+                      className="studio-input w-full px-2.5 py-1.5 tabular-nums"
+                    />
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
         </div>
       </div>
 
-      {/* 2. Subtítulos y estilo visual */}
+      {/* 2. Subtítulos */}
       <div role="tabpanel" aria-labelledby="adv-tab-subtitles" hidden={tab !== "subtitles"}>
         <div className="grid grid-cols-1 gap-6 p-5 lg:grid-cols-12">
           <div className="space-y-4 lg:col-span-7">
@@ -567,348 +672,445 @@ export function ProjectAdvancedConfig({
                 </select>
               </div>
             )}
-            <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
-              <div>
-                <label htmlFor="adv-v-tone" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                  Tono visual del montaje
-                </label>
-                <input
-                  id="adv-v-tone"
-                  type="text"
-                  value={draft.visual.visual_tone}
-                  onChange={(e) =>
-                    onChange({ ...draft, visual: { ...draft.visual, visual_tone: e.target.value } })
-                  }
-                  className="studio-input mt-1 w-full px-3 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label htmlFor="adv-s-font" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                  Tipografía de subtítulos
-                </label>
-                <select
-                  id="adv-s-font"
-                  value={draft.subtitles.font_file}
-                  onChange={(e) => {
-                    const chosen = fonts.find((f) => f.filename === e.target.value);
-                    onChange({
-                      ...draft,
-                      subtitles: {
-                        ...draft.subtitles,
-                        font_file: e.target.value,
-                        font_name: chosen?.display_name || e.target.value,
-                      },
-                    });
-                  }}
-                  className="studio-input mt-1 w-full px-3 py-2 text-sm"
-                >
-                  {fonts.map((f) => (
-                    <option key={f.filename} value={f.filename}>
-                      {f.display_name} ({f.scope === "profile" ? "Propia" : "Incluida"})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
 
-            <div className="flex flex-wrap items-center gap-3 text-xs">
-              <label className="studio-btn-secondary inline-flex cursor-pointer items-center gap-1.5 px-3 py-1.5 font-semibold">
-                <Type className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} aria-hidden="true" />
-                Subir fuente .ttf / .otf
-                <input
-                  type="file"
-                  accept=".ttf,.otf"
-                  className="sr-only"
-                  onChange={async (e) => {
-                    const f = e.target.files?.[0];
-                    if (!f) return;
-                    const base = await resolvePersistedId();
-                    const updated = await api.uploadProfileFont(base.id, f);
-                    onChange(structuredClone(updated));
-                    onProfilePersisted?.(updated);
-                    setFonts(await api.listFonts(base.id));
-                    onAnnounce("Tipografía personalizada cargada.");
-                  }}
-                />
-              </label>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
-              <div>
-                <label htmlFor="adv-c-prim" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                  Color texto
-                </label>
-                <input
-                  id="adv-c-prim"
-                  type="color"
-                  value={draft.subtitles.primary_color}
-                  onChange={(e) =>
-                    onChange({ ...draft, subtitles: { ...draft.subtitles, primary_color: e.target.value } })
-                  }
-                  className="studio-input mt-1 h-9 w-full cursor-pointer p-1"
-                />
+            {draft.subtitles.enabled === false ? (
+              <div className="studio-card-subtle p-4 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                Los subtítulos quemados están desactivados para este proyecto. El archivo <code>.srt</code> igualmente se genera como respaldo.
               </div>
-              <div>
-                <label htmlFor="adv-c-high" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                  Palabra activa
-                </label>
-                <input
-                  id="adv-c-high"
-                  type="color"
-                  value={draft.subtitles.highlight_color}
-                  onChange={(e) =>
-                    onChange({ ...draft, subtitles: { ...draft.subtitles, highlight_color: e.target.value } })
-                  }
-                  className="studio-input mt-1 h-9 w-full cursor-pointer p-1"
-                />
-              </div>
-              <div>
-                <label htmlFor="adv-c-out" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                  Contorno
-                </label>
-                <input
-                  id="adv-c-out"
-                  type="color"
-                  value={draft.subtitles.outline_color}
-                  onChange={(e) =>
-                    onChange({ ...draft, subtitles: { ...draft.subtitles, outline_color: e.target.value } })
-                  }
-                  className="studio-input mt-1 h-9 w-full cursor-pointer p-1"
-                />
-              </div>
-              <div>
-                <label htmlFor="adv-s-size" className="block font-semibold tabular-nums" style={{ color: "var(--ink-secondary)" }}>
-                  Tamaño Short ({draft.subtitles.font_size_short})
-                </label>
-                <input
-                  id="adv-s-size"
-                  type="range"
-                  min={40}
-                  max={96}
-                  value={draft.subtitles.font_size_short}
-                  onChange={(e) =>
-                    onChange({ ...draft, subtitles: { ...draft.subtitles, font_size_short: Number(e.target.value) } })
-                  }
-                  className="mt-3 w-full"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-wrap gap-4 text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
-              <label className="flex cursor-pointer items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={draft.subtitles.uppercase}
-                  onChange={(e) =>
-                    onChange({ ...draft, subtitles: { ...draft.subtitles, uppercase: e.target.checked } })
-                  }
-                  className="h-4 w-4"
-                />
-                MAYÚSCULAS
-              </label>
-              <label className="flex cursor-pointer items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={draft.subtitles.box_enabled}
-                  onChange={(e) =>
-                    onChange({ ...draft, subtitles: { ...draft.subtitles, box_enabled: e.target.checked } })
-                  }
-                  className="h-4 w-4"
-                />
-                Caja de fondo semitransparente
-              </label>
-              <label className="flex items-center gap-2">
-                Palabras/línea Short:
-                <input
-                  type="number"
-                  min={1}
-                  max={8}
-                  value={draft.subtitles.words_per_line_short}
-                  onChange={(e) =>
-                    onChange({
-                      ...draft,
-                      subtitles: { ...draft.subtitles, words_per_line_short: Number(e.target.value) },
-                    })
-                  }
-                  className="studio-input w-16 px-2 py-1 tabular-nums"
-                />
-              </label>
-              <label className="flex items-center gap-2">
-                Palabras/línea Largo:
-                <input
-                  type="number"
-                  min={2}
-                  max={14}
-                  value={draft.subtitles.words_per_line_long}
-                  onChange={(e) =>
-                    onChange({
-                      ...draft,
-                      subtitles: { ...draft.subtitles, words_per_line_long: Number(e.target.value) },
-                    })
-                  }
-                  className="studio-input w-16 px-2 py-1 tabular-nums"
-                />
-              </label>
-            </div>
-
-            <div className="studio-card-subtle grid grid-cols-1 gap-3 p-3.5 text-xs sm:grid-cols-2">
-              <div>
-                <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
-                  Ritmo cambio plano Shorts (seg)
-                </span>
-                <div className="mt-1.5 flex gap-2">
-                  <input
-                    aria-label="Mínimo ritmo Short"
-                    type="number"
-                    step="0.5"
-                    min={1}
-                    value={draft.visual.short_cut_min_sec}
-                    onChange={(e) =>
-                      onChange({ ...draft, visual: { ...draft.visual, short_cut_min_sec: Number(e.target.value) } })
-                    }
-                    className="studio-input w-full px-2.5 py-1.5 tabular-nums"
-                  />
-                  <input
-                    aria-label="Máximo ritmo Short"
-                    type="number"
-                    step="0.5"
-                    min={1.5}
-                    value={draft.visual.short_cut_max_sec}
-                    onChange={(e) =>
-                      onChange({ ...draft, visual: { ...draft.visual, short_cut_max_sec: Number(e.target.value) } })
-                    }
-                    className="studio-input w-full px-2.5 py-1.5 tabular-nums"
-                  />
-                </div>
-              </div>
-              <div>
-                <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
-                  Ritmo cambio plano Largos (seg)
-                </span>
-                <div className="mt-1.5 flex gap-2">
-                  <input
-                    aria-label="Mínimo ritmo Largo"
-                    type="number"
-                    step="0.5"
-                    min={2}
-                    value={draft.visual.long_cut_min_sec}
-                    onChange={(e) =>
-                      onChange({ ...draft, visual: { ...draft.visual, long_cut_min_sec: Number(e.target.value) } })
-                    }
-                    className="studio-input w-full px-2.5 py-1.5 tabular-nums"
-                  />
-                  <input
-                    aria-label="Máximo ritmo Largo"
-                    type="number"
-                    step="0.5"
-                    min={3}
-                    value={draft.visual.long_cut_max_sec}
-                    onChange={(e) =>
-                      onChange({ ...draft, visual: { ...draft.visual, long_cut_max_sec: Number(e.target.value) } })
-                    }
-                    className="studio-input w-full px-2.5 py-1.5 tabular-nums"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <fieldset className="studio-card-subtle space-y-3 p-3.5 text-xs">
-              <legend className="px-1 font-bold" style={{ color: "var(--ink-primary)" }}>
-                Gancho visual inicial (pantalla completa)
-              </legend>
-              <label className="flex cursor-pointer items-center gap-2 font-medium" style={{ color: "var(--ink-secondary)" }}>
-                <input
-                  type="checkbox"
-                  checked={draft.subtitles.visual_hook_enabled ?? true}
-                  onChange={(e) =>
-                    onChange({
-                      ...draft,
-                      subtitles: { ...draft.subtitles, visual_hook_enabled: e.target.checked },
-                    })
-                  }
-                  className="h-4 w-4"
-                />
-                Mostrar gancho visual 100% pantalla con lo que dice la voz inicial
-              </label>
-
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                {(
-                  [
-                    ["kinetic_fullscreen", "Cinético dinámico"],
-                    ["editorial_card", "Tarjeta editorial"],
-                    ["bold_minimal", "Minimal con progreso"],
-                  ] as [VisualHookStyle, string][]
-                ).map(([val, lbl]) => (
-                  <label
-                    key={val}
-                    className="studio-card flex cursor-pointer items-center gap-2 px-2.5 py-2 font-medium"
-                    style={{
-                      borderColor:
-                        (draft.subtitles.visual_hook_style ?? "kinetic_fullscreen") === val
-                          ? "var(--accent)"
-                          : "var(--border-subtle)",
-                    }}
-                  >
-                    <input
-                      type="radio"
-                      name="adv_visual_hook_style"
-                      checked={(draft.subtitles.visual_hook_style ?? "kinetic_fullscreen") === val}
-                      onChange={() =>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+                  <div>
+                    <label htmlFor="adv-s-font" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                      Tipografía de subtítulos
+                    </label>
+                    <select
+                      id="adv-s-font"
+                      value={draft.subtitles.font_file}
+                      onChange={(e) => {
+                        const chosen = fonts.find((f) => f.filename === e.target.value);
                         onChange({
                           ...draft,
-                          subtitles: { ...draft.subtitles, visual_hook_style: val },
+                          subtitles: {
+                            ...draft.subtitles,
+                            font_file: e.target.value,
+                            font_name: chosen?.display_name || e.target.value,
+                          },
+                        });
+                      }}
+                      className="studio-input mt-1 w-full px-3 py-2 text-sm"
+                    >
+                      {fonts.map((f) => (
+                        <option key={f.filename} value={f.filename}>
+                          {f.display_name} ({f.scope === "profile" ? "Propia" : "Incluida"})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex items-end">
+                    <label className="studio-btn-secondary inline-flex w-full cursor-pointer items-center justify-center gap-1.5 px-3 py-2 font-semibold">
+                      <Type className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} aria-hidden="true" />
+                      Subir fuente .ttf / .otf
+                      <input
+                        type="file"
+                        accept=".ttf,.otf"
+                        className="sr-only"
+                        onChange={async (e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          const base = await resolvePersistedId();
+                          const updated = await api.uploadProfileFont(base.id, f);
+                          onChange(structuredClone(updated));
+                          onProfilePersisted?.(updated);
+                          setFonts(await api.listFonts(base.id));
+                          onAnnounce("Tipografía personalizada cargada.");
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
+                  <div>
+                    <label htmlFor="adv-c-prim" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                      Color texto
+                    </label>
+                    <input
+                      id="adv-c-prim"
+                      type="color"
+                      value={draft.subtitles.primary_color}
+                      onChange={(e) =>
+                        onChange({ ...draft, subtitles: { ...draft.subtitles, primary_color: e.target.value } })
+                      }
+                      className="studio-input mt-1 h-9 w-full cursor-pointer p-1"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="adv-c-high" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                      Palabra activa
+                    </label>
+                    <input
+                      id="adv-c-high"
+                      type="color"
+                      value={draft.subtitles.highlight_color}
+                      onChange={(e) =>
+                        onChange({ ...draft, subtitles: { ...draft.subtitles, highlight_color: e.target.value } })
+                      }
+                      className="studio-input mt-1 h-9 w-full cursor-pointer p-1"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="adv-c-out" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                      Contorno
+                    </label>
+                    <input
+                      id="adv-c-out"
+                      type="color"
+                      value={draft.subtitles.outline_color}
+                      onChange={(e) =>
+                        onChange({ ...draft, subtitles: { ...draft.subtitles, outline_color: e.target.value } })
+                      }
+                      className="studio-input mt-1 h-9 w-full cursor-pointer p-1"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+                  <div>
+                    <label htmlFor="adv-s-size" className="block font-semibold tabular-nums" style={{ color: "var(--ink-secondary)" }}>
+                      Tamaño Short ({draft.subtitles.font_size_short}px)
+                    </label>
+                    <input
+                      id="adv-s-size"
+                      type="range"
+                      min={40}
+                      max={96}
+                      value={draft.subtitles.font_size_short}
+                      onChange={(e) =>
+                        onChange({ ...draft, subtitles: { ...draft.subtitles, font_size_short: Number(e.target.value) } })
+                      }
+                      className="mt-2 w-full"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="adv-s-size-long" className="block font-semibold tabular-nums" style={{ color: "var(--ink-secondary)" }}>
+                      Tamaño Horizontal / Largo ({draft.subtitles.font_size_long}px)
+                    </label>
+                    <input
+                      id="adv-s-size-long"
+                      type="range"
+                      min={32}
+                      max={80}
+                      value={draft.subtitles.font_size_long}
+                      onChange={(e) =>
+                        onChange({ ...draft, subtitles: { ...draft.subtitles, font_size_long: Number(e.target.value) } })
+                      }
+                      className="mt-2 w-full"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-4 text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
+                  <label className="flex items-center gap-2">
+                    Palabras/línea Short:
+                    <input
+                      type="number"
+                      min={1}
+                      max={8}
+                      value={draft.subtitles.words_per_line_short}
+                      onChange={(e) =>
+                        onChange({
+                          ...draft,
+                          subtitles: { ...draft.subtitles, words_per_line_short: Number(e.target.value) },
                         })
                       }
-                      className="h-3.5 w-3.5"
+                      className="studio-input w-16 px-2 py-1 tabular-nums"
                     />
-                    <span>{lbl}</span>
                   </label>
-                ))}
-              </div>
-            </fieldset>
+                  <label className="flex items-center gap-2">
+                    Palabras/línea Largo:
+                    <input
+                      type="number"
+                      min={2}
+                      max={14}
+                      value={draft.subtitles.words_per_line_long}
+                      onChange={(e) =>
+                        onChange({
+                          ...draft,
+                          subtitles: { ...draft.subtitles, words_per_line_long: Number(e.target.value) },
+                        })
+                      }
+                      className="studio-input w-16 px-2 py-1 tabular-nums"
+                    />
+                  </label>
+                </div>
 
-            <div className="studio-card-subtle flex flex-wrap items-center justify-between gap-4 p-3.5 text-xs">
-              <label className="flex cursor-pointer items-center gap-2 font-semibold" style={{ color: "var(--ink-primary)" }}>
-                <input
-                  type="checkbox"
-                  checked={draft.subtitles.speaker_colors_enabled ?? true}
-                  onChange={(e) =>
-                    onChange({
-                      ...draft,
-                      subtitles: { ...draft.subtitles, speaker_colors_enabled: e.target.checked },
-                    })
-                  }
-                  className="h-4 w-4"
-                />
-                Color automático por hablante
-              </label>
-              <div className="flex flex-wrap gap-1.5">
-                {(draft.subtitles.speaker_palette || []).slice(0, 6).map((hex, pIdx) => (
-                  <input
-                    key={pIdx}
-                    type="color"
-                    aria-label={`Color hablante ${pIdx + 1}`}
-                    value={hex}
-                    onChange={(e) => {
-                      const next = [...(draft.subtitles.speaker_palette || [])];
-                      next[pIdx] = e.target.value;
-                      onChange({ ...draft, subtitles: { ...draft.subtitles, speaker_palette: next } });
-                    }}
-                    className="h-6 w-7 cursor-pointer rounded border"
-                    style={{ borderColor: "var(--border-strong)" }}
-                  />
-                ))}
-              </div>
+                <fieldset className="studio-card-subtle space-y-3 p-3.5 text-xs">
+                  <legend className="px-1 font-bold" style={{ color: "var(--ink-primary)" }}>
+                    Gancho visual inicial (pantalla completa)
+                  </legend>
+                  <label className="flex cursor-pointer items-center gap-2 font-medium" style={{ color: "var(--ink-secondary)" }}>
+                    <input
+                      type="checkbox"
+                      checked={draft.subtitles.visual_hook_enabled ?? true}
+                      onChange={(e) =>
+                        onChange({
+                          ...draft,
+                          subtitles: { ...draft.subtitles, visual_hook_enabled: e.target.checked },
+                        })
+                      }
+                      className="h-4 w-4"
+                    />
+                    Mostrar gancho visual 100% pantalla con lo que dice la voz inicial
+                  </label>
+
+                  {(draft.subtitles.visual_hook_enabled ?? true) && (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      {(
+                        [
+                          ["kinetic_fullscreen", "Cinético dinámico"],
+                          ["editorial_card", "Tarjeta editorial"],
+                          ["bold_minimal", "Minimal con progreso"],
+                        ] as [VisualHookStyle, string][]
+                      ).map(([val, lbl]) => (
+                        <label
+                          key={val}
+                          className="studio-card flex cursor-pointer items-center gap-2 px-2.5 py-2 font-medium"
+                          style={{
+                            borderColor:
+                              (draft.subtitles.visual_hook_style ?? "kinetic_fullscreen") === val
+                                ? "var(--accent)"
+                                : "var(--border-subtle)",
+                          }}
+                        >
+                          <input
+                            type="radio"
+                            name="adv_visual_hook_style"
+                            checked={(draft.subtitles.visual_hook_style ?? "kinetic_fullscreen") === val}
+                            onChange={() =>
+                              onChange({
+                                ...draft,
+                                subtitles: { ...draft.subtitles, visual_hook_style: val },
+                              })
+                            }
+                            className="h-3.5 w-3.5"
+                          />
+                          <span>{lbl}</span>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                </fieldset>
+
+                <details className="studio-card-subtle p-3.5 text-xs">
+                  <summary className="cursor-pointer font-bold" style={{ color: "var(--ink-primary)" }}>
+                    Ajuste fino de subtítulos, caja, sombras y colores por hablante
+                  </summary>
+                  <div className="mt-3 space-y-3">
+                    <div className="flex flex-wrap gap-4 font-medium" style={{ color: "var(--ink-secondary)" }}>
+                      <label className="flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={draft.subtitles.uppercase}
+                          onChange={(e) =>
+                            onChange({ ...draft, subtitles: { ...draft.subtitles, uppercase: e.target.checked } })
+                          }
+                          className="h-4 w-4"
+                        />
+                        MAYÚSCULAS
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={draft.subtitles.box_enabled}
+                          onChange={(e) =>
+                            onChange({ ...draft, subtitles: { ...draft.subtitles, box_enabled: e.target.checked } })
+                          }
+                          className="h-4 w-4"
+                        />
+                        Caja de fondo semitransparente
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                      <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Grosor contorno ({draft.subtitles.outline_width})
+                        <input
+                          type="number"
+                          min={0}
+                          max={12}
+                          value={draft.subtitles.outline_width}
+                          onChange={(e) =>
+                            onChange({ ...draft, subtitles: { ...draft.subtitles, outline_width: Number(e.target.value) } })
+                          }
+                          className="studio-input mt-1 w-full px-2 py-1 tabular-nums"
+                        />
+                      </label>
+                      <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Sombra ({draft.subtitles.shadow_depth})
+                        <input
+                          type="number"
+                          min={0}
+                          max={10}
+                          value={draft.subtitles.shadow_depth}
+                          onChange={(e) =>
+                            onChange({ ...draft, subtitles: { ...draft.subtitles, shadow_depth: Number(e.target.value) } })
+                          }
+                          className="studio-input mt-1 w-full px-2 py-1 tabular-nums"
+                        />
+                      </label>
+                      <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Color caja
+                        <input
+                          type="color"
+                          value={draft.subtitles.box_color}
+                          onChange={(e) =>
+                            onChange({ ...draft, subtitles: { ...draft.subtitles, box_color: e.target.value } })
+                          }
+                          className="studio-input mt-1 h-8 w-full cursor-pointer p-0.5"
+                        />
+                      </label>
+                      <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Opacidad caja ({draft.subtitles.box_opacity})
+                        <input
+                          type="number"
+                          step="0.05"
+                          min={0.1}
+                          max={1}
+                          value={draft.subtitles.box_opacity}
+                          onChange={(e) =>
+                            onChange({ ...draft, subtitles: { ...draft.subtitles, box_opacity: Number(e.target.value) } })
+                          }
+                          className="studio-input mt-1 w-full px-2 py-1 tabular-nums"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Prefijo de gancho
+                        <input
+                          type="text"
+                          value={draft.subtitles.hook_prefix_text || ""}
+                          onChange={(e) =>
+                            onChange({ ...draft, subtitles: { ...draft.subtitles, hook_prefix_text: e.target.value } })
+                          }
+                          placeholder="Opcional"
+                          className="studio-input mt-1 w-full px-2.5 py-1.5"
+                        />
+                      </label>
+                      <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Texto CTA final (subtítulo)
+                        <input
+                          type="text"
+                          value={draft.subtitles.cta_text || ""}
+                          onChange={(e) =>
+                            onChange({ ...draft, subtitles: { ...draft.subtitles, cta_text: e.target.value } })
+                          }
+                          placeholder="Escucha el episodio completo..."
+                          className="studio-input mt-1 w-full px-2.5 py-1.5"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                      <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Fondo hook
+                        <input
+                          type="color"
+                          value={draft.subtitles.visual_hook_bg_color || "#0B0F1A"}
+                          onChange={(e) =>
+                            onChange({ ...draft, subtitles: { ...draft.subtitles, visual_hook_bg_color: e.target.value } })
+                          }
+                          className="studio-input mt-1 h-8 w-full cursor-pointer p-0.5"
+                        />
+                      </label>
+                      <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Texto hook
+                        <input
+                          type="color"
+                          value={draft.subtitles.visual_hook_text_color || "#FFFFFF"}
+                          onChange={(e) =>
+                            onChange({ ...draft, subtitles: { ...draft.subtitles, visual_hook_text_color: e.target.value } })
+                          }
+                          className="studio-input mt-1 h-8 w-full cursor-pointer p-0.5"
+                        />
+                      </label>
+                      <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Acento hook
+                        <input
+                          type="color"
+                          value={draft.subtitles.visual_hook_accent_color || "#FFD400"}
+                          onChange={(e) =>
+                            onChange({ ...draft, subtitles: { ...draft.subtitles, visual_hook_accent_color: e.target.value } })
+                          }
+                          className="studio-input mt-1 h-8 w-full cursor-pointer p-0.5"
+                        />
+                      </label>
+                      <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Opacidad hook
+                        <input
+                          type="number"
+                          step="0.05"
+                          min={0.1}
+                          max={1}
+                          value={draft.subtitles.visual_hook_bg_opacity ?? 0.72}
+                          onChange={(e) =>
+                            onChange({ ...draft, subtitles: { ...draft.subtitles, visual_hook_bg_opacity: Number(e.target.value) } })
+                          }
+                          className="studio-input mt-1 w-full px-2 py-1 tabular-nums"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-4 border-t pt-3" style={{ borderColor: "var(--border-subtle)" }}>
+                      <label className="flex cursor-pointer items-center gap-2 font-semibold" style={{ color: "var(--ink-primary)" }}>
+                        <input
+                          type="checkbox"
+                          checked={draft.subtitles.speaker_colors_enabled ?? true}
+                          onChange={(e) =>
+                            onChange({
+                              ...draft,
+                              subtitles: { ...draft.subtitles, speaker_colors_enabled: e.target.checked },
+                            })
+                          }
+                          className="h-4 w-4"
+                        />
+                        Color automático por hablante
+                      </label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(draft.subtitles.speaker_palette || []).slice(0, 6).map((hex, pIdx) => (
+                          <input
+                            key={pIdx}
+                            type="color"
+                            aria-label={`Color hablante ${pIdx + 1}`}
+                            value={hex}
+                            onChange={(e) => {
+                              const next = [...(draft.subtitles.speaker_palette || [])];
+                              next[pIdx] = e.target.value;
+                              onChange({ ...draft, subtitles: { ...draft.subtitles, speaker_palette: next } });
+                            }}
+                            className="h-6 w-7 cursor-pointer rounded border"
+                            style={{ borderColor: "var(--border-strong)" }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </details>
+              </>
+            )}
+          </div>
+
+          {draft.subtitles.enabled !== false && (
+            <div className="lg:col-span-5">
+              <SubtitlePreview
+                profileId={draft.id || "ejemplo_podcast"}
+                subtitles={draft.subtitles}
+                visualTone={draft.visual.visual_tone}
+              />
             </div>
-          </div>
-
-          <div className="lg:col-span-5">
-            <SubtitlePreview
-              profileId={draft.id || "ejemplo_podcast"}
-              subtitles={draft.subtitles}
-              visualTone={draft.visual.visual_tone}
-            />
-          </div>
+          )}
         </div>
       </div>
 
@@ -1029,20 +1231,15 @@ export function ProjectAdvancedConfig({
                 <h4 className="text-sm font-bold" style={{ color: "var(--ink-primary)" }}>
                   1. Cortinilla inicial de contexto
                 </h4>
-                <label className="flex cursor-pointer items-center gap-2 font-semibold">
-                  <input
-                    type="checkbox"
-                    checked={ic.enabled && (ic.mode || "auto_if_needed") !== "off"}
-                    onChange={(e) =>
-                      updateIntro({
-                        enabled: e.target.checked,
-                        mode: e.target.checked ? (ic.mode === "off" || !ic.mode ? "auto_if_needed" : ic.mode) : "off",
-                      })
-                    }
-                    className="h-4 w-4"
-                  />
-                  Activada
-                </label>
+                <span
+                  className="rounded px-2 py-0.5 text-[11px] font-semibold"
+                  style={{
+                    backgroundColor: (ic.mode || (ic.enabled ? "auto_if_needed" : "off")) !== "off" ? "var(--accent-soft)" : "var(--bg-subtle)",
+                    color: (ic.mode || (ic.enabled ? "auto_if_needed" : "off")) !== "off" ? "var(--accent)" : "var(--ink-muted)",
+                  }}
+                >
+                  {(ic.mode || (ic.enabled ? "auto_if_needed" : "off")) === "off" ? "Desactivada" : "Activa"}
+                </span>
               </div>
 
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
@@ -1070,135 +1267,217 @@ export function ProjectAdvancedConfig({
                 ))}
               </div>
 
-              <div className="space-y-2 pt-1">
-                <span className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                  Modalidad de presentación (qué ve y escucha el espectador)
-                </span>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  {(
-                    [
-                      ["tts_curtain", "Con voz IA mejorada (Opción A)", "Frase periodística concreta + voz TTS previa al clip"],
-                      ["visual_banner_no_voice", "Rótulo visual SIN voz IA", "La voz real del podcast empieza en t=0.0 con cabecera arriba"],
-                      ["visual_card_silent", "Tarjeta visual sin voz (1.8-2.5s)", "Cortinilla gráfica breve + SFX suave sin locución IA"],
-                    ] as [IntroCurtainPresentation, string, string][]
-                  ).map(([pVal, pTitle, pDesc]) => {
-                    const activePres = (ic.presentation_mode || "tts_curtain") === pVal;
-                    return (
-                      <label
-                        key={pVal}
-                        className="studio-card-subtle flex cursor-pointer flex-col gap-0.5 p-2.5"
-                        style={{ borderColor: activePres ? "var(--accent)" : "var(--border-subtle)" }}
-                      >
-                        <span className="flex items-center gap-2 font-semibold" style={{ color: "var(--ink-primary)" }}>
-                          <input
-                            type="radio"
-                            name="adv_ic_pres"
-                            checked={activePres}
-                            onChange={() => updateIntro({ presentation_mode: pVal, tts_enabled: pVal === "tts_curtain" })}
-                            className="h-3.5 w-3.5"
-                          />
-                          {pTitle}
-                        </span>
-                        <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>{pDesc}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-                {(ic.presentation_mode || "tts_curtain") === "visual_banner_no_voice" && (
-                  <div className="flex items-center gap-3 pt-1">
-                    <label htmlFor="adv-ic-banner-dur" className="font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                      Duración del rótulo superior (seg):
-                    </label>
-                    <input
-                      id="adv-ic-banner-dur"
-                      type="number"
-                      min={2.5}
-                      max={8.0}
-                      step={0.5}
-                      value={ic.banner_duration_sec ?? 4.5}
-                      onChange={(e) => updateIntro({ banner_duration_sec: Number(e.target.value) })}
-                      className="studio-input w-24 px-2 py-1 text-xs tabular-nums"
-                    />
+              {(ic.mode || (ic.enabled ? "auto_if_needed" : "off")) !== "off" && (
+                <>
+                  <div className="space-y-2 pt-1">
+                    <span className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                      Modalidad de presentación (qué ve y escucha el espectador)
+                    </span>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      {(
+                        [
+                          ["tts_curtain", "Con voz IA mejorada", "Frase periodística + voz TTS previa al clip"],
+                          ["visual_banner_no_voice", "Rótulo visual SIN voz IA", "La voz real empieza en t=0.0 con cabecera arriba"],
+                          ["visual_card_silent", "Tarjeta visual sin voz (2s)", "Cortinilla gráfica breve + SFX suave sin voz IA"],
+                        ] as [IntroCurtainPresentation, string, string][]
+                      ).map(([pVal, pTitle, pDesc]) => {
+                        const activePres = (ic.presentation_mode || "tts_curtain") === pVal;
+                        return (
+                          <label
+                            key={pVal}
+                            className="studio-card-subtle flex cursor-pointer flex-col gap-0.5 p-2.5"
+                            style={{ borderColor: activePres ? "var(--accent)" : "var(--border-subtle)" }}
+                          >
+                            <span className="flex items-center gap-2 font-semibold" style={{ color: "var(--ink-primary)" }}>
+                              <input
+                                type="radio"
+                                name="adv_ic_pres"
+                                checked={activePres}
+                                onChange={() => updateIntro({ presentation_mode: pVal, tts_enabled: pVal === "tts_curtain" })}
+                                className="h-3.5 w-3.5"
+                              />
+                              {pTitle}
+                            </span>
+                            <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>{pDesc}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
                   </div>
-                )}
-              </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label htmlFor="adv-ic-tpl" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Plantilla gancho
-                  </label>
-                  <select
-                    id="adv-ic-tpl"
-                    value={ic.hook_template}
-                    onChange={(e) => updateIntro({ hook_template: e.target.value })}
-                    className="studio-input mt-1 w-full px-2.5 py-2"
-                  >
-                    {INTRO_HOOK_TEMPLATES.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="adv-ic-disp" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Presentación en pantalla
-                  </label>
-                  <select
-                    id="adv-ic-disp"
-                    value={ic.display_mode}
-                    onChange={(e) => updateIntro({ display_mode: e.target.value as IntroCurtainDisplayMode })}
-                    className="studio-input mt-1 w-full px-2.5 py-2"
-                  >
-                    <option value="multi_phrase">Frases secuenciales</option>
-                    <option value="single_screen">Pantalla única karaoke</option>
-                  </select>
-                </div>
-              </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                      <label htmlFor="adv-ic-tpl" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Plantilla gancho
+                      </label>
+                      <select
+                        id="adv-ic-tpl"
+                        value={ic.hook_template}
+                        onChange={(e) => updateIntro({ hook_template: e.target.value })}
+                        className="studio-input mt-1 w-full px-2.5 py-2"
+                      >
+                        {INTRO_HOOK_TEMPLATES.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="adv-ic-badge" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Etiqueta superior
+                      </label>
+                      <input
+                        id="adv-ic-badge"
+                        type="text"
+                        value={ic.badge_text}
+                        onChange={(e) => updateIntro({ badge_text: e.target.value })}
+                        placeholder="Auto"
+                        className="studio-input mt-1 w-full px-2.5 py-2"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="adv-ic-acc" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Color acento
+                      </label>
+                      <input
+                        id="adv-ic-acc"
+                        type="color"
+                        value={ic.accent_color}
+                        onChange={(e) => updateIntro({ accent_color: e.target.value })}
+                        className="studio-input mt-1 h-9 w-full cursor-pointer p-1"
+                      />
+                    </div>
+                  </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div>
-                  <label htmlFor="adv-ic-bg" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Fondo cortinilla
-                  </label>
-                  <select
-                    id="adv-ic-bg"
-                    value={ic.bg_mode}
-                    onChange={(e) => updateIntro({ bg_mode: e.target.value as IntroCurtainBgMode })}
-                    className="studio-input mt-1 w-full px-2.5 py-2"
-                  >
-                    <option value="blurred_clip_video">Clip difuminado</option>
-                    <option value="solid_gradient">Color sólido</option>
-                    <option value="custom_image">Imagen propia</option>
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="adv-ic-badge" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Etiqueta superior
-                  </label>
-                  <input
-                    id="adv-ic-badge"
-                    type="text"
-                    value={ic.badge_text}
-                    onChange={(e) => updateIntro({ badge_text: e.target.value })}
-                    placeholder="Auto"
-                    className="studio-input mt-1 w-full px-2.5 py-2"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="adv-ic-acc" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Color acento
-                  </label>
-                  <input
-                    id="adv-ic-acc"
-                    type="color"
-                    value={ic.accent_color}
-                    onChange={(e) => updateIntro({ accent_color: e.target.value })}
-                    className="studio-input mt-1 h-9 w-full cursor-pointer p-1"
-                  />
-                </div>
-              </div>
+                  <details className="studio-card-subtle p-3">
+                    <summary className="cursor-pointer font-bold" style={{ color: "var(--ink-primary)" }}>
+                      Ajuste fino de cortinilla inicial (colores, tiempos y formato)
+                    </summary>
+                    <div className="mt-3 space-y-3">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div>
+                          <label htmlFor="adv-ic-disp" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                            Presentación en pantalla
+                          </label>
+                          <select
+                            id="adv-ic-disp"
+                            value={ic.display_mode}
+                            onChange={(e) => updateIntro({ display_mode: e.target.value as IntroCurtainDisplayMode })}
+                            className="studio-input mt-1 w-full px-2.5 py-2"
+                          >
+                            <option value="multi_phrase">Frases secuenciales</option>
+                            <option value="single_screen">Pantalla única karaoke</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label htmlFor="adv-ic-bg" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                            Fondo cortinilla
+                          </label>
+                          <select
+                            id="adv-ic-bg"
+                            value={ic.bg_mode}
+                            onChange={(e) => updateIntro({ bg_mode: e.target.value as IntroCurtainBgMode })}
+                            className="studio-input mt-1 w-full px-2.5 py-2"
+                          >
+                            <option value="blurred_clip_video">Clip difuminado</option>
+                            <option value="solid_gradient">Color sólido</option>
+                            <option value="custom_image">Imagen propia</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                        <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                          Color fondo
+                          <input
+                            type="color"
+                            value={ic.bg_primary_color}
+                            onChange={(e) => updateIntro({ bg_primary_color: e.target.value })}
+                            className="studio-input mt-1 h-8 w-full cursor-pointer p-0.5"
+                          />
+                        </label>
+                        <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                          Color texto
+                          <input
+                            type="color"
+                            value={ic.text_color}
+                            onChange={(e) => updateIntro({ text_color: e.target.value })}
+                            className="studio-input mt-1 h-8 w-full cursor-pointer p-0.5"
+                          />
+                        </label>
+                        <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                          Mín / Máx (s)
+                          <div className="mt-1 flex gap-1">
+                            <input
+                              type="number"
+                              step="0.2"
+                              min={1}
+                              value={ic.min_sec}
+                              onChange={(e) => updateIntro({ min_sec: Number(e.target.value) })}
+                              className="studio-input w-full px-1.5 py-1 tabular-nums"
+                            />
+                            <input
+                              type="number"
+                              step="0.2"
+                              max={12}
+                              value={ic.max_sec}
+                              onChange={(e) => updateIntro({ max_sec: Number(e.target.value) })}
+                              className="studio-input w-full px-1.5 py-1 tabular-nums"
+                            />
+                          </div>
+                        </label>
+                        <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                          Rótulo (seg)
+                          <input
+                            id="adv-ic-banner-dur"
+                            type="number"
+                            min={2.5}
+                            max={8.0}
+                            step={0.5}
+                            value={ic.banner_duration_sec ?? 4.5}
+                            onChange={(e) => updateIntro({ banner_duration_sec: Number(e.target.value) })}
+                            className="studio-input mt-1 w-full px-2 py-1 tabular-nums"
+                          />
+                        </label>
+                      </div>
+
+                      <div>
+                        <label htmlFor="adv-ic-custom-prompt" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                          Instrucción personalizada del gancho IA
+                        </label>
+                        <input
+                          id="adv-ic-custom-prompt"
+                          type="text"
+                          value={ic.custom_hook_prompt || ""}
+                          onChange={(e) => updateIntro({ custom_hook_prompt: e.target.value })}
+                          placeholder="Opcional: tono o enfoque específico para redactar el hook..."
+                          className="studio-input mt-1 w-full px-2.5 py-1.5"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap gap-4" style={{ color: "var(--ink-secondary)" }}>
+                        <label className="flex cursor-pointer items-center gap-1.5">
+                          <input type="checkbox" checked={ic.apply_to_shorts} onChange={(e) => updateIntro({ apply_to_shorts: e.target.checked })} />
+                          Shorts
+                        </label>
+                        <label className="flex cursor-pointer items-center gap-1.5">
+                          <input type="checkbox" checked={ic.apply_to_medium} onChange={(e) => updateIntro({ apply_to_medium: e.target.checked })} />
+                          Medios
+                        </label>
+                        <label className="flex cursor-pointer items-center gap-1.5">
+                          <input type="checkbox" checked={ic.apply_to_long} onChange={(e) => updateIntro({ apply_to_long: e.target.checked })} />
+                          Largos
+                        </label>
+                        <label className="flex cursor-pointer items-center gap-1.5">
+                          <input type="checkbox" checked={ic.transition_sfx} onChange={(e) => updateIntro({ transition_sfx: e.target.checked })} />
+                          Sonido transición (SFX)
+                        </label>
+                      </div>
+                    </div>
+                  </details>
+                </>
+              )}
             </div>
 
             {/* Outro curtain */}
@@ -1218,121 +1497,216 @@ export function ProjectAdvancedConfig({
                 </label>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div>
-                  <label htmlFor="adv-oc-head" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Titular cierre
-                  </label>
-                  <input
-                    id="adv-oc-head"
-                    type="text"
-                    value={oc.headline_text}
-                    onChange={(e) => updateOutro({ headline_text: e.target.value })}
-                    className="studio-input mt-1 w-full px-2.5 py-1.5"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="adv-oc-dur" className="block font-semibold tabular-nums" style={{ color: "var(--ink-secondary)" }}>
-                    Duración ({oc.duration_sec.toFixed(1)}s)
-                  </label>
-                  <input
-                    id="adv-oc-dur"
-                    type="range"
-                    min={2.5}
-                    max={10}
-                    step={0.5}
-                    value={oc.duration_sec}
-                    onChange={(e) => updateOutro({ duration_sec: Number(e.target.value) })}
-                    className="mt-2.5 w-full"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="adv-oc-amode" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Mezcla audio cierre
-                  </label>
-                  <select
-                    id="adv-oc-amode"
-                    value={oc.audio_mode}
-                    onChange={(e) => updateOutro({ audio_mode: e.target.value as OutroAudioMode })}
-                    className="studio-input mt-1 w-full px-2.5 py-1.5"
-                  >
-                    <option value="no_overlap_lcut">L-Cut limpio (sin pisar voz)</option>
-                    <option value="duck_podcast_bg">Podcast baja de fondo</option>
-                  </select>
-                </div>
-              </div>
+              {oc.enabled && (
+                <>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                      <label htmlFor="adv-oc-head" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Titular cierre
+                      </label>
+                      <input
+                        id="adv-oc-head"
+                        type="text"
+                        value={oc.headline_text}
+                        onChange={(e) => updateOutro({ headline_text: e.target.value })}
+                        className="studio-input mt-1 w-full px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="adv-oc-dur" className="block font-semibold tabular-nums" style={{ color: "var(--ink-secondary)" }}>
+                        Duración ({oc.duration_sec.toFixed(1)}s)
+                      </label>
+                      <input
+                        id="adv-oc-dur"
+                        type="range"
+                        min={2.5}
+                        max={10}
+                        step={0.5}
+                        value={oc.duration_sec}
+                        onChange={(e) => updateOutro({ duration_sec: Number(e.target.value) })}
+                        className="mt-2.5 w-full"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="adv-oc-amode" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Mezcla audio cierre
+                      </label>
+                      <select
+                        id="adv-oc-amode"
+                        value={oc.audio_mode}
+                        onChange={(e) => updateOutro({ audio_mode: e.target.value as OutroAudioMode })}
+                        className="studio-input mt-1 w-full px-2.5 py-1.5"
+                      >
+                        <option value="no_overlap_lcut">L-Cut limpio (sin pisar voz)</option>
+                        <option value="duck_podcast_bg">Podcast baja de fondo</option>
+                      </select>
+                    </div>
+                  </div>
 
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <label className="studio-btn-secondary inline-flex cursor-pointer items-center gap-1.5 px-3 py-1.5 text-xs">
-                  <Music className="h-3.5 w-3.5" aria-hidden="true" />
-                  {oc.custom_audio_filename ? `Audio: ${oc.custom_audio_filename}` : "Subir jingle / música de cierre"}
-                  <input
-                    type="file"
-                    accept=".mp3,.wav,.m4a,.ogg"
-                    className="sr-only"
-                    onChange={async (e) => {
-                      const f = e.target.files?.[0];
-                      if (!f) return;
-                      const base = await resolvePersistedId();
-                      const saved = await api.uploadOutroAudio(base.id, f);
-                      onChange(structuredClone(saved));
-                      onProfilePersisted?.(saved);
-                      onAnnounce("Audio propio de cierre guardado.");
-                    }}
-                  />
-                </label>
-                {oc.custom_audio_filename && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const base = await resolvePersistedId();
-                      const saved = await api.deleteOutroAudio(base.id);
-                      onChange(structuredClone(saved));
-                      onProfilePersisted?.(saved);
-                    }}
-                    className="studio-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 text-xs"
-                    style={{ color: "var(--danger)" }}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Quitar audio
-                  </button>
-                )}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <label className="studio-btn-secondary inline-flex cursor-pointer items-center gap-1.5 px-3 py-1.5 text-xs">
+                      <Music className="h-3.5 w-3.5" aria-hidden="true" />
+                      {oc.custom_audio_filename ? `Audio: ${oc.custom_audio_filename}` : "Subir jingle / música de cierre"}
+                      <input
+                        type="file"
+                        accept=".mp3,.wav,.m4a,.ogg"
+                        className="sr-only"
+                        onChange={async (e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          const base = await resolvePersistedId();
+                          const saved = await api.uploadOutroAudio(base.id, f);
+                          onChange(structuredClone(saved));
+                          onProfilePersisted?.(saved);
+                          onAnnounce("Audio propio de cierre guardado.");
+                        }}
+                      />
+                    </label>
+                    {oc.custom_audio_filename && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const base = await resolvePersistedId();
+                          const saved = await api.deleteOutroAudio(base.id);
+                          onChange(structuredClone(saved));
+                          onProfilePersisted?.(saved);
+                        }}
+                        className="studio-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 text-xs"
+                        style={{ color: "var(--danger)" }}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Quitar audio
+                      </button>
+                    )}
 
-                {!oc.custom_audio_filename && (
-                  <button
-                    type="button"
-                    disabled={outroTtsLoading}
-                    onClick={async () => {
-                      setOutroTtsLoading(true);
-                      setOutroTtsMsg(null);
-                      try {
-                        const base = await resolvePersistedId();
-                        const res = await api.previewProfileOutroTts(base.id, {
-                          force: false,
-                          tts_text: oc.tts_text,
-                          tts_engine: ic.tts_engine,
-                          tts_voice: ic.tts_voice,
-                          tts_rate: ic.tts_rate,
-                          openrouter_audio_model: ic.openrouter_audio_model,
-                        });
-                        onChange(structuredClone(res.profile));
-                        onProfilePersisted?.(res.profile);
-                        setOutroAudioPreviewUrl(`${res.url}?t=${Date.now()}`);
-                        setOutroTtsMsg(`Cierre listo (${res.duration_sec.toFixed(1)}s): «${res.text_used}»`);
-                      } catch (err) {
-                        setOutroTtsMsg(err instanceof Error ? err.message : "Error generando audio de cierre");
-                      } finally {
-                        setOutroTtsLoading(false);
-                      }
-                    }}
-                    className="studio-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
-                  >
-                    <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    {outroTtsLoading ? "Generando..." : "Previsualizar cierre IA"}
-                  </button>
-                )}
-              </div>
-              {outroTtsMsg && <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>{outroTtsMsg}</p>}
-              {outroAudioPreviewUrl && <audio controls src={outroAudioPreviewUrl} className="w-full" />}
+                    {!oc.custom_audio_filename && (
+                      <button
+                        type="button"
+                        disabled={outroTtsLoading}
+                        onClick={async () => {
+                          setOutroTtsLoading(true);
+                          setOutroTtsMsg(null);
+                          try {
+                            const base = await resolvePersistedId();
+                            const res = await api.previewProfileOutroTts(base.id, {
+                              force: false,
+                              tts_text: oc.tts_text,
+                              tts_engine: ic.tts_engine,
+                              tts_voice: ic.tts_voice,
+                              tts_rate: ic.tts_rate,
+                              openrouter_audio_model: ic.openrouter_audio_model,
+                            });
+                            onChange(structuredClone(res.profile));
+                            onProfilePersisted?.(res.profile);
+                            setOutroAudioPreviewUrl(`${res.url}?t=${Date.now()}`);
+                            setOutroTtsMsg(`Cierre listo (${res.duration_sec.toFixed(1)}s): «${res.text_used}»`);
+                          } catch (err) {
+                            setOutroTtsMsg(err instanceof Error ? err.message : "Error generando audio de cierre");
+                          } finally {
+                            setOutroTtsLoading(false);
+                          }
+                        }}
+                        className="studio-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                      >
+                        <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        {outroTtsLoading ? "Generando..." : "Previsualizar cierre IA"}
+                      </button>
+                    )}
+                  </div>
+                  {outroTtsMsg && <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>{outroTtsMsg}</p>}
+                  {outroAudioPreviewUrl && <audio controls src={outroAudioPreviewUrl} className="w-full" />}
+
+                  <details className="studio-card-subtle p-3">
+                    <summary className="cursor-pointer font-bold" style={{ color: "var(--ink-primary)" }}>
+                      Ajuste fino de cierre final (textos, colores y formatos)
+                    </summary>
+                    <div className="mt-3 space-y-3">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                          Nombre del canal en cierre
+                          <input
+                            type="text"
+                            value={oc.channel_name_text || ""}
+                            onChange={(e) => updateOutro({ channel_name_text: e.target.value })}
+                            placeholder={draft.podcast_name}
+                            className="studio-input mt-1 w-full px-2.5 py-1.5"
+                          />
+                        </label>
+                        <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                          Texto CTA plataformas
+                          <input
+                            type="text"
+                            value={oc.platform_cta_text || ""}
+                            onChange={(e) => updateOutro({ platform_cta_text: e.target.value })}
+                            placeholder="Escúchalo en Spotify e iVoox"
+                            className="studio-input mt-1 w-full px-2.5 py-1.5"
+                          />
+                        </label>
+                      </div>
+                      <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Texto locutado por voz IA (opcional)
+                        <input
+                          type="text"
+                          value={oc.tts_text || ""}
+                          onChange={(e) => updateOutro({ tts_text: e.target.value })}
+                          placeholder="Auto según podcast"
+                          className="studio-input mt-1 w-full px-2.5 py-1.5"
+                        />
+                      </label>
+                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                        <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                          Color fondo
+                          <input
+                            type="color"
+                            value={oc.bg_primary_color}
+                            onChange={(e) => updateOutro({ bg_primary_color: e.target.value })}
+                            className="studio-input mt-1 h-8 w-full cursor-pointer p-0.5"
+                          />
+                        </label>
+                        <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                          Color acento
+                          <input
+                            type="color"
+                            value={oc.accent_color}
+                            onChange={(e) => updateOutro({ accent_color: e.target.value })}
+                            className="studio-input mt-1 h-8 w-full cursor-pointer p-0.5"
+                          />
+                        </label>
+                        <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                          Color texto
+                          <input
+                            type="color"
+                            value={oc.text_color}
+                            onChange={(e) => updateOutro({ text_color: e.target.value })}
+                            className="studio-input mt-1 h-8 w-full cursor-pointer p-0.5"
+                          />
+                        </label>
+                      </div>
+                      <div className="flex flex-wrap gap-4" style={{ color: "var(--ink-secondary)" }}>
+                        <label className="flex cursor-pointer items-center gap-1.5">
+                          <input type="checkbox" checked={oc.apply_to_shorts} onChange={(e) => updateOutro({ apply_to_shorts: e.target.checked })} />
+                          Shorts
+                        </label>
+                        <label className="flex cursor-pointer items-center gap-1.5">
+                          <input type="checkbox" checked={oc.apply_to_medium} onChange={(e) => updateOutro({ apply_to_medium: e.target.checked })} />
+                          Medios
+                        </label>
+                        <label className="flex cursor-pointer items-center gap-1.5">
+                          <input type="checkbox" checked={oc.apply_to_long} onChange={(e) => updateOutro({ apply_to_long: e.target.checked })} />
+                          Largos
+                        </label>
+                        <label className="flex cursor-pointer items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={oc.use_profile_outro_cta_logo ?? true}
+                            onChange={(e) => updateOutro({ use_profile_outro_cta_logo: e.target.checked })}
+                          />
+                          Mostrar logo CTA
+                        </label>
+                      </div>
+                    </div>
+                  </details>
+                </>
+              )}
             </div>
           </div>
 
@@ -1454,53 +1828,6 @@ export function ProjectAdvancedConfig({
               Nivelar volumen entre múltiples hablantes (dynaudnorm)
             </label>
 
-            <div className="grid grid-cols-3 gap-3">
-              <div>
-                <label htmlFor="adv-sil-db" className="font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                  Umbral (dB)
-                </label>
-                <input
-                  id="adv-sil-db"
-                  type="number"
-                  value={draft.audio.silence_threshold_db}
-                  onChange={(e) =>
-                    onChange({ ...draft, audio: { ...draft.audio, silence_threshold_db: Number(e.target.value) } })
-                  }
-                  className="studio-input mt-1 w-full px-2.5 py-2 tabular-nums"
-                />
-              </div>
-              <div>
-                <label htmlFor="adv-sil-min" className="font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                  Silencio mín. (s)
-                </label>
-                <input
-                  id="adv-sil-min"
-                  type="number"
-                  step="0.1"
-                  value={draft.audio.min_silence_sec}
-                  onChange={(e) =>
-                    onChange({ ...draft, audio: { ...draft.audio, min_silence_sec: Number(e.target.value) } })
-                  }
-                  className="studio-input mt-1 w-full px-2.5 py-2 tabular-nums"
-                />
-              </div>
-              <div>
-                <label htmlFor="adv-sil-keep" className="font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                  Margen natural (s)
-                </label>
-                <input
-                  id="adv-sil-keep"
-                  type="number"
-                  step="0.02"
-                  value={draft.audio.keep_silence_sec}
-                  onChange={(e) =>
-                    onChange({ ...draft, audio: { ...draft.audio, keep_silence_sec: Number(e.target.value) } })
-                  }
-                  className="studio-input mt-1 w-full px-2.5 py-2 tabular-nums"
-                />
-              </div>
-            </div>
-
             <div className="studio-card-subtle space-y-3 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
@@ -1527,456 +1854,331 @@ export function ProjectAdvancedConfig({
                 </label>
               </div>
 
-              <div className="space-y-2.5 text-xs">
-                <div>
-                  <label htmlFor="adv-bgm-track" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Pista por defecto (pack libre de derechos para YouTube)
-                  </label>
-                  <select
-                    id="adv-bgm-track"
-                    value={draft.audio.bg_music_track_id || "doc_deep_haze"}
-                    onChange={(e) =>
-                      onChange({
-                        ...draft,
-                        audio: { ...draft.audio, bg_music_track_id: e.target.value },
-                      })
-                    }
-                    className="studio-input mt-1 w-full px-2.5 py-1.5 text-xs"
-                  >
-                    {musicLibrary
-                      .filter((t) => t.scope === "bundled")
-                      .map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.title} — {t.mood}
-                        </option>
-                      ))}
-                  </select>
-                </div>
+              {Boolean(draft.audio.bg_music_enabled ?? Boolean(draft.audio.bg_music_filename)) && (
+                <div className="space-y-2.5 text-xs">
+                  <div>
+                    <label htmlFor="adv-bgm-track" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                      Pista por defecto (pack libre de derechos para YouTube)
+                    </label>
+                    <select
+                      id="adv-bgm-track"
+                      value={draft.audio.bg_music_track_id || "doc_deep_haze"}
+                      onChange={(e) =>
+                        onChange({
+                          ...draft,
+                          audio: { ...draft.audio, bg_music_track_id: e.target.value },
+                        })
+                      }
+                      className="studio-input mt-1 w-full px-2.5 py-1.5 text-xs"
+                    >
+                      {musicLibrary
+                        .filter((t) => t.scope === "bundled")
+                        .map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.title} — {t.mood}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
 
-                {(() => {
-                  const activePreview = draft.audio.bg_music_filename && draft.id
-                    ? api.profileAudioUrl(draft.id, draft.audio.bg_music_filename)
-                    : musicLibrary.find((t) => t.id === (draft.audio.bg_music_track_id || "doc_deep_haze"))?.preview_url;
-                  return activePreview ? (
-                    <audio controls preload="none" src={activePreview} className="h-8 w-full" />
-                  ) : null;
-                })()}
+                  {(() => {
+                    const activePreview = draft.audio.bg_music_filename && draft.id
+                      ? api.profileAudioUrl(draft.id, draft.audio.bg_music_filename)
+                      : musicLibrary.find((t) => t.id === (draft.audio.bg_music_track_id || "doc_deep_haze"))?.preview_url;
+                    return activePreview ? (
+                      <audio controls preload="none" src={activePreview} className="h-8 w-full" />
+                    ) : null;
+                  })()}
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <span style={{ color: "var(--ink-secondary)" }}>
-                    Pista propia del proyecto:{" "}
-                    <strong style={{ color: "var(--ink-primary)" }}>
-                      {draft.audio.bg_music_filename || "Usando pista del pack"}
-                    </strong>
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <label className="studio-btn-secondary cursor-pointer px-2.5 py-1 font-semibold">
-                      Subir pista propia
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <span style={{ color: "var(--ink-secondary)" }}>
+                      Pista propia del proyecto:{" "}
+                      <strong style={{ color: "var(--ink-primary)" }}>
+                        {draft.audio.bg_music_filename || "Usando pista del pack"}
+                      </strong>
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <label className="studio-btn-secondary cursor-pointer px-2.5 py-1 font-semibold">
+                        Subir pista propia
+                        <input
+                          type="file"
+                          accept=".mp3,.wav,.m4a,.ogg"
+                          aria-label="Subir música de fondo"
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            if (!f) return;
+                            const base = await resolvePersistedId();
+                            const updated = await api.uploadBgMusic(base.id, f);
+                            onChange(structuredClone(updated));
+                            onProfilePersisted?.(updated);
+                            api.listMusicLibrary(base.id).then(setMusicLibrary).catch(() => {});
+                            onAnnounce("Música de fondo cargada.");
+                          }}
+                          className="sr-only"
+                        />
+                      </label>
+                      {draft.audio.bg_music_filename && draft.id && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const updated = await api.deleteBgMusic(draft.id);
+                            onChange(structuredClone(updated));
+                            onProfilePersisted?.(updated);
+                            api.listMusicLibrary(draft.id).then(setMusicLibrary).catch(() => {});
+                            onAnnounce("Pista propia quitada; se usará el pack por defecto.");
+                          }}
+                          className="studio-btn-secondary px-2.5 py-1 font-semibold"
+                          style={{ color: "var(--danger)" }}
+                        >
+                          Quitar propia
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <label className="flex-1 text-xs tabular-nums" style={{ color: "var(--ink-secondary)" }}>
+                      Volumen música: <strong>{draft.audio.bg_music_volume_db} dB</strong>
                       <input
-                        type="file"
-                        accept=".mp3,.wav,.m4a,.ogg"
-                        aria-label="Subir música de fondo"
-                        onChange={async (e) => {
-                          const f = e.target.files?.[0];
-                          if (!f) return;
-                          const base = await resolvePersistedId();
-                          const updated = await api.uploadBgMusic(base.id, f);
-                          onChange(structuredClone(updated));
-                          onProfilePersisted?.(updated);
-                          api.listMusicLibrary(base.id).then(setMusicLibrary).catch(() => {});
-                          onAnnounce("Música de fondo cargada.");
-                        }}
-                        className="sr-only"
+                        type="range"
+                        min={-42}
+                        max={-10}
+                        value={draft.audio.bg_music_volume_db}
+                        onChange={(e) =>
+                          onChange({ ...draft, audio: { ...draft.audio, bg_music_volume_db: Number(e.target.value) } })
+                        }
+                        className="mt-1 block w-full"
                       />
                     </label>
-                    {draft.audio.bg_music_filename && draft.id && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const updated = await api.deleteBgMusic(draft.id);
-                          onChange(structuredClone(updated));
-                          onProfilePersisted?.(updated);
-                          api.listMusicLibrary(draft.id).then(setMusicLibrary).catch(() => {});
-                          onAnnounce("Pista propia quitada; se usará el pack por defecto.");
-                        }}
-                        className="studio-btn-secondary px-2.5 py-1 font-semibold"
-                        style={{ color: "var(--danger)" }}
-                      >
-                        Quitar propia
-                      </button>
-                    )}
+                    <label className="flex cursor-pointer items-center gap-2 font-medium" style={{ color: "var(--ink-primary)" }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.audio.bg_music_auto_ducking ?? true}
+                        onChange={(e) =>
+                          onChange({ ...draft, audio: { ...draft.audio, bg_music_auto_ducking: e.target.checked } })
+                        }
+                        className="h-4 w-4"
+                      />
+                      Auto-ducking al hablar
+                    </label>
                   </div>
                 </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <label className="flex-1 text-xs tabular-nums" style={{ color: "var(--ink-secondary)" }}>
-                    Volumen música: <strong>{draft.audio.bg_music_volume_db} dB</strong>
-                    <input
-                      type="range"
-                      min={-42}
-                      max={-10}
-                      value={draft.audio.bg_music_volume_db}
-                      onChange={(e) =>
-                        onChange({ ...draft, audio: { ...draft.audio, bg_music_volume_db: Number(e.target.value) } })
-                      }
-                      className="mt-1 block w-full"
-                    />
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2 font-medium" style={{ color: "var(--ink-primary)" }}>
-                    <input
-                      type="checkbox"
-                      checked={draft.audio.bg_music_auto_ducking ?? true}
-                      onChange={(e) =>
-                        onChange({ ...draft, audio: { ...draft.audio, bg_music_auto_ducking: e.target.checked } })
-                      }
-                      className="h-4 w-4"
-                    />
-                    Auto-ducking al hablar
-                  </label>
-                </div>
-              </div>
+              )}
             </div>
           </div>
 
-          <div className="space-y-3 text-xs">
-            <div className="flex items-center gap-2 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-              <ShieldAlert className="h-4 w-4" style={{ color: "var(--danger)" }} aria-hidden="true" />
-              Palabras censuradas (corte limpio)
-            </div>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                aria-label="Añadir palabra prohibida"
-                value={newWord}
-                onChange={(e) => setNewWord(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    addCensoredWord();
-                  }
-                }}
-                placeholder="Ej. palabra o marca..."
-                className="studio-input flex-1 px-3 py-2 text-xs"
-              />
-              <button type="button" onClick={addCensoredWord} className="studio-btn-secondary px-3 py-2 text-xs">
-                Añadir
-              </button>
-            </div>
-            <div className="studio-card-subtle flex min-h-24 flex-wrap content-start gap-2 p-3">
-              {draft.audio.censored_words.length === 0 ? (
-                <span style={{ color: "var(--ink-muted)" }}>Sin palabras censuradas.</span>
-              ) : (
-                draft.audio.censored_words.map((w, idx) => (
-                  <span
-                    key={w + idx}
-                    className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium"
-                    style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
-                  >
-                    {w}
-                    <button
-                      type="button"
-                      aria-label={`Quitar ${w}`}
-                      onClick={() =>
-                        onChange({
-                          ...draft,
-                          audio: {
-                            ...draft.audio,
-                            censored_words: draft.audio.censored_words.filter((_, i) => i !== idx),
-                          },
-                        })
-                      }
+          <div className="space-y-4 text-xs">
+            <div className="space-y-3">
+              <div className="flex items-center gap-2 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
+                <ShieldAlert className="h-4 w-4" style={{ color: "var(--danger)" }} aria-hidden="true" />
+                Palabras censuradas (corte limpio)
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  aria-label="Añadir palabra prohibida"
+                  value={newWord}
+                  onChange={(e) => setNewWord(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      addCensoredWord();
+                    }
+                  }}
+                  placeholder="Ej. palabra o marca..."
+                  className="studio-input flex-1 px-3 py-2 text-xs"
+                />
+                <button type="button" onClick={addCensoredWord} className="studio-btn-secondary px-3 py-2 text-xs">
+                  Añadir
+                </button>
+              </div>
+              <div className="studio-card-subtle flex min-h-20 flex-wrap content-start gap-2 p-3">
+                {draft.audio.censored_words.length === 0 ? (
+                  <span style={{ color: "var(--ink-muted)" }}>Sin palabras censuradas.</span>
+                ) : (
+                  draft.audio.censored_words.map((w, idx) => (
+                    <span
+                      key={w + idx}
+                      className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium"
+                      style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
                     >
-                      <X className="h-3 w-3" aria-hidden="true" />
-                    </button>
-                  </span>
-                ))
-              )}
+                      {w}
+                      <button
+                        type="button"
+                        aria-label={`Quitar ${w}`}
+                        onClick={() =>
+                          onChange({
+                            ...draft,
+                            audio: {
+                              ...draft.audio,
+                              censored_words: draft.audio.censored_words.filter((_, i) => i !== idx),
+                            },
+                          })
+                        }
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))
+                )}
+              </div>
             </div>
+
+            <details className="studio-card-subtle p-3.5 text-xs">
+              <summary className="cursor-pointer font-bold" style={{ color: "var(--ink-primary)" }}>
+                Ajuste fino de silencios y masterización (LUFS / crossfade)
+              </summary>
+              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
+                <div>
+                  <label htmlFor="adv-sil-db" className="font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                    Umbral silencio (dB)
+                  </label>
+                  <input
+                    id="adv-sil-db"
+                    type="number"
+                    value={draft.audio.silence_threshold_db}
+                    onChange={(e) =>
+                      onChange({ ...draft, audio: { ...draft.audio, silence_threshold_db: Number(e.target.value) } })
+                    }
+                    className="studio-input mt-1 w-full px-2.5 py-1.5 tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="adv-sil-min" className="font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                    Silencio mín. (s)
+                  </label>
+                  <input
+                    id="adv-sil-min"
+                    type="number"
+                    step="0.1"
+                    value={draft.audio.min_silence_sec}
+                    onChange={(e) =>
+                      onChange({ ...draft, audio: { ...draft.audio, min_silence_sec: Number(e.target.value) } })
+                    }
+                    className="studio-input mt-1 w-full px-2.5 py-1.5 tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="adv-sil-keep" className="font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                    Margen natural (s)
+                  </label>
+                  <input
+                    id="adv-sil-keep"
+                    type="number"
+                    step="0.02"
+                    value={draft.audio.keep_silence_sec}
+                    onChange={(e) =>
+                      onChange({ ...draft, audio: { ...draft.audio, keep_silence_sec: Number(e.target.value) } })
+                    }
+                    className="studio-input mt-1 w-full px-2.5 py-1.5 tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="adv-lufs" className="font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                    Sonoridad (LUFS)
+                  </label>
+                  <input
+                    id="adv-lufs"
+                    type="number"
+                    step="1"
+                    min={-24}
+                    max={-8}
+                    value={draft.audio.target_lufs}
+                    onChange={(e) =>
+                      onChange({ ...draft, audio: { ...draft.audio, target_lufs: Number(e.target.value) } })
+                    }
+                    className="studio-input mt-1 w-full px-2.5 py-1.5 tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="adv-xfade-ms" className="font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                    Crossfade cortes (ms)
+                  </label>
+                  <input
+                    id="adv-xfade-ms"
+                    type="number"
+                    step="5"
+                    min={0}
+                    max={120}
+                    value={draft.audio.crossfade_ms}
+                    onChange={(e) =>
+                      onChange({ ...draft, audio: { ...draft.audio, crossfade_ms: Number(e.target.value) } })
+                    }
+                    className="studio-input mt-1 w-full px-2.5 py-1.5 tabular-nums"
+                  />
+                </div>
+              </div>
+            </details>
           </div>
         </div>
       </div>
 
-      {/* 5. Imágenes y fuentes de stock */}
+      {/* 5. Estilo visual y stock */}
       <div role="tabpanel" aria-labelledby="adv-tab-images" hidden={tab !== "images"}>
         <div className="space-y-5 p-5 text-xs">
-          <div
-            onDragOver={(e) => {
-              e.preventDefault();
-              setImgDrag(true);
-            }}
-            onDragLeave={() => setImgDrag(false)}
-            onDrop={handleDropImages}
-            className="flex flex-col items-center justify-center rounded-lg border border-dashed p-5 text-center transition"
-            style={{
-              borderColor: imgDrag ? "var(--accent)" : "var(--border-strong)",
-              backgroundColor: imgDrag ? "var(--accent-soft)" : "var(--bg-subtle)",
-            }}
-          >
-            <ImagePlus className="h-7 w-7" style={{ color: "var(--accent)" }} aria-hidden="true" />
-            <p className="mt-1.5 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-              Arrastra fotos del presentador, logos o recursos gráficos del canal
-            </p>
-            <label className="studio-btn-primary mt-3 cursor-pointer px-3.5 py-1.5 text-xs">
-              Seleccionar imágenes
-              <input
-                type="file"
-                multiple
-                accept=".png,.jpg,.jpeg,.webp,.avif,.jfif,.bmp,.tiff,.tif,.gif,.heic,.heif,image/*"
-                className="sr-only"
-                onChange={(e) => {
-                  handleUploadImages(e.target.files).catch((err) => {
-                    onAnnounce(err instanceof Error ? err.message : "Error subiendo imágenes");
-                  });
-                }}
-              />
-            </label>
-          </div>
-
-          {/* Pre-production AI Image generator */}
-          <div className="studio-card-subtle p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-sm font-bold" style={{ color: "var(--ink-primary)" }}>
-                Generación de imagen de apoyo (Pre-producción)
-              </span>
-              <span className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                Opcional antes de crear vídeos
-              </span>
-            </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
-              <input
-                type="text"
-                aria-label="Descripción de la imagen"
-                value={aiPrompt}
-                onChange={(e) => setAiPrompt(e.target.value)}
-                placeholder="Describe la escena o gráfico que necesitas..."
-                className="studio-input px-3 py-2 sm:col-span-7"
-              />
-              <select
-                aria-label="Relación de aspecto imagen"
-                value={aiAspect}
-                onChange={(e) => setAiAspect(e.target.value as AspectRatio)}
-                className="studio-input px-2.5 py-2 sm:col-span-2"
-              >
-                <option value="9:16">9:16</option>
-                <option value="16:9">16:9</option>
-                <option value="1:1">1:1</option>
-              </select>
-              <button
-                type="button"
-                disabled={aiGenerating || !aiPrompt.trim()}
-                onClick={async () => {
-                  setAiGenerating(true);
-                  setAiError(null);
-                  try {
-                    const res = await api.generateAIImage(aiPrompt.trim(), aiAspect);
-                    setAiPreview(res);
-                    if (!aiTitle.trim()) setAiTitle(aiPrompt.trim().slice(0, 48));
-                  } catch (err) {
-                    setAiError(err instanceof Error ? err.message : "Error generando imagen");
-                  } finally {
-                    setAiGenerating(false);
-                  }
-                }}
-                className="studio-btn-secondary px-3 py-2 sm:col-span-3"
-              >
-                {aiGenerating ? "Generando..." : "Generar vista previa"}
-              </button>
-            </div>
-            {aiError && <p style={{ color: "var(--danger)" }}>{aiError}</p>}
-            {aiPreview && (
-              <div className="studio-card flex flex-col gap-3 p-3 sm:flex-row">
-                <img
-                  src={aiPreview.preview_url}
-                  alt={aiTitle || "Vista previa"}
-                  className="h-24 w-24 shrink-0 rounded object-cover"
-                />
-                <div className="grid flex-1 grid-cols-1 gap-2 sm:grid-cols-3">
-                  <input
-                    type="text"
-                    value={aiTitle}
-                    onChange={(e) => setAiTitle(e.target.value)}
-                    placeholder="Título"
-                    className="studio-input px-2.5 py-1.5"
-                  />
-                  <select
-                    value={aiPriority}
-                    onChange={(e) => setAiPriority(e.target.value as ImagePriority)}
-                    className="studio-input px-2 py-1.5"
-                  >
-                    <option value="alta">Prioridad Alta</option>
-                    <option value="media">Prioridad Media</option>
-                    <option value="baja">Prioridad Baja</option>
-                  </select>
-                  <select
-                    value={aiMode}
-                    onChange={(e) => setAiMode(e.target.value as ImageDisplayMode)}
-                    className="studio-input px-2 py-1.5"
-                  >
-                    <option value="fullscreen_zoom">Pantalla completa</option>
-                    <option value="pip_overlay">Recuadro (PiP)</option>
-                    <option value="watermark">Marca de agua</option>
-                    <option value="outro_cta">Cierre CTA</option>
-                  </select>
-                  <input
-                    type="text"
-                    value={aiUsage}
-                    onChange={(e) => setAiUsage(e.target.value)}
-                    placeholder="Cuándo mostrarla..."
-                    className="studio-input px-2.5 py-1.5 sm:col-span-2"
-                  />
-                  <button
-                    type="button"
-                    disabled={aiSaving}
-                    onClick={async () => {
-                      setAiSaving(true);
-                      try {
-                        const base = await resolvePersistedId();
-                        const updated = await api.addProfileAIImage(base.id, {
-                          preview_filename: aiPreview.preview_filename,
-                          title: aiTitle.trim() || "Imagen IA",
-                          usage_instructions: aiUsage.trim(),
-                          priority: aiPriority,
-                          display_mode: aiMode,
-                        });
-                        onChange(structuredClone(updated));
-                        onProfilePersisted?.(updated);
-                        setAiPreview(null);
-                        setAiPrompt("");
-                        setAiTitle("");
-                        setAiUsage("");
-                        onAnnounce("Imagen añadida al proyecto.");
-                      } catch (err) {
-                        setAiError(err instanceof Error ? err.message : "No se pudo guardar");
-                      } finally {
-                        setAiSaving(false);
-                      }
-                    }}
-                    className="studio-btn-primary inline-flex items-center justify-center gap-1 px-3 py-1.5"
-                  >
-                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                    {aiSaving ? "Guardando..." : "Añadir"}
-                  </button>
-                </div>
+          <div className="studio-card-subtle flex flex-wrap items-center justify-between gap-2 p-3.5">
+            <div>
+              <div className="font-bold" style={{ color: "var(--ink-primary)" }}>
+                Fotos propias e imágenes IA del proyecto ({draft.custom_images.length})
               </div>
-            )}
+              <div className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                Sube carpetas, gestiona tus fotos y genera imágenes de apoyo directamente desde la pestaña <strong>«Mis imágenes»</strong> del proyecto.
+              </div>
+            </div>
           </div>
 
-          {draft.custom_images.length > 0 && (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              {draft.custom_images.map((img, idx) => (
-                <div key={img.id} className="studio-card flex gap-3 p-3">
-                  <img
-                    src={`/api/profiles/${encodeURIComponent(draft.id)}/images/${encodeURIComponent(img.filename)}`}
-                    alt={img.title}
-                    className="h-20 w-20 shrink-0 rounded object-cover"
-                  />
-                  <div className="flex-1 space-y-1.5">
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        type="text"
-                        aria-label="Título imagen"
-                        value={img.title}
-                        onChange={(e) =>
-                          onChange({
-                            ...draft,
-                            custom_images: draft.custom_images.map((x, i) =>
-                              i === idx ? { ...x, title: e.target.value } : x,
-                            ),
-                          })
-                        }
-                        className="studio-input flex-1 px-2 py-1 font-semibold"
-                      />
-                      <button
-                        type="button"
-                        aria-label={`Eliminar ${img.title}`}
-                        onClick={async () => {
-                          const updated = await api.deleteProfileImage(draft.id, img.id);
-                          onChange(structuredClone(updated));
-                          onProfilePersisted?.(updated);
-                        }}
-                        className="studio-btn-secondary p-1.5"
-                        style={{ color: "var(--danger)" }}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-                    <input
-                      type="text"
-                      aria-label="Instrucciones de uso"
-                      value={img.usage_instructions}
-                      onChange={(e) =>
+          {isContentCreation && (
+            <fieldset className="studio-card-subtle space-y-2.5 p-4">
+              <legend className="px-1 font-bold" style={{ color: "var(--ink-primary)" }}>
+                Velocidad de cambio de escena y fotografía
+              </legend>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {VISUAL_PACE_OPTIONS.map((opt) => {
+                  const inferredPreset: VisualPacePreset =
+                    draft.visual.visual_pace_preset ||
+                    (draft.visual.long_cut_max_sec <= 5.2
+                      ? "ultra_fast"
+                      : draft.visual.long_cut_max_sec <= 7.5
+                        ? "fast"
+                        : draft.visual.long_cut_max_sec <= 10.5
+                          ? "balanced"
+                          : "relaxed");
+                  const active = inferredPreset === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
                         onChange({
                           ...draft,
-                          custom_images: draft.custom_images.map((x, i) =>
-                            i === idx ? { ...x, usage_instructions: e.target.value } : x,
-                          ),
+                          visual: {
+                            ...draft.visual,
+                            visual_pace_preset: opt.id,
+                            short_cut_min_sec: opt.shortMin,
+                            short_cut_max_sec: opt.shortMax,
+                            long_cut_min_sec: opt.longMin,
+                            long_cut_max_sec: opt.longMax,
+                          },
                         })
                       }
-                      placeholder="Cuándo mostrar esta imagen..."
-                      className="studio-input w-full px-2 py-1"
-                    />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Visual pacing selector (4 options, faster default) */}
-          <fieldset className="studio-card-subtle space-y-2.5 p-4">
-            <legend className="px-1 font-bold" style={{ color: "var(--ink-primary)" }}>
-              Velocidad de cambio de escena y fotografía
-            </legend>
-            <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-              Controla cada cuántos segundos cambia la imagen o el plano durante el vídeo.
-            </p>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {VISUAL_PACE_OPTIONS.map((opt) => {
-                const inferredPreset: VisualPacePreset =
-                  draft.visual.visual_pace_preset ||
-                  (draft.visual.long_cut_max_sec <= 5.2
-                    ? "ultra_fast"
-                    : draft.visual.long_cut_max_sec <= 7.5
-                      ? "fast"
-                      : draft.visual.long_cut_max_sec <= 10.5
-                        ? "balanced"
-                        : "relaxed");
-                const active = inferredPreset === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() =>
-                      onChange({
-                        ...draft,
-                        visual: {
-                          ...draft.visual,
-                          visual_pace_preset: opt.id,
-                          short_cut_min_sec: opt.shortMin,
-                          short_cut_max_sec: opt.shortMax,
-                          long_cut_min_sec: opt.longMin,
-                          long_cut_max_sec: opt.longMax,
-                        },
-                      })
-                    }
-                    className="studio-card flex flex-col items-start gap-0.5 p-2.5 text-left transition"
-                    style={{
-                      borderWidth: active ? "2px" : "1px",
-                      borderColor: active ? "var(--accent)" : "var(--border-subtle)",
-                      backgroundColor: active ? "var(--accent-soft)" : "var(--bg-surface)",
-                    }}
-                  >
-                    <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
-                      {opt.label}
-                    </span>
-                    <span className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                      {opt.desc}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            <div className="mt-3 grid gap-2 sm:grid-cols-2">
-              <label className="studio-card-subtle flex cursor-pointer items-start gap-2.5 p-2.5">
+                      className="studio-card flex flex-col items-start gap-0.5 p-2.5 text-left transition"
+                      style={{
+                        borderWidth: active ? "2px" : "1px",
+                        borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                        backgroundColor: active ? "var(--accent-soft)" : "var(--bg-surface)",
+                      }}
+                    >
+                      <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
+                        {opt.label}
+                      </span>
+                      <span className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                        {opt.desc}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <label className="mt-2 flex cursor-pointer items-center gap-2 font-medium" style={{ color: "var(--ink-primary)" }}>
                 <input
                   type="checkbox"
                   checked={draft.visual.dynamic_narrative_pacing ?? true}
@@ -1986,45 +2188,33 @@ export function ProjectAdvancedConfig({
                       visual: { ...draft.visual, dynamic_narrative_pacing: e.target.checked },
                     })
                   }
-                  className="mt-0.5"
+                  className="h-4 w-4"
                 />
-                <span className="text-[12px]">
-                  <strong style={{ color: "var(--ink-primary)" }}>Ritmo narrativo dinámico (sin efecto PowerPoint)</strong>
-                  <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                    Alterna cortes rápidos (1.2–3s) en datos/modelos con planos largos en reflexiones.
-                  </span>
-                </span>
+                Ritmo narrativo dinámico (alterna datos y reflexiones sin cortar frases a medias)
               </label>
-              <label className="studio-card-subtle flex cursor-pointer items-start gap-2.5 p-2.5">
-                <input
-                  type="checkbox"
-                  checked={draft.visual.enable_screen_verification_audit ?? true}
-                  onChange={(e) =>
-                    onChange({
-                      ...draft,
-                      visual: { ...draft.visual, enable_screen_verification_audit: e.target.checked },
-                    })
-                  }
-                  className="mt-0.5"
-                />
-                <span className="text-[12px]">
-                  <strong style={{ color: "var(--ink-primary)" }}>Doble auditoría visual subtítulo↔pantalla</strong>
-                  <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                    Verifica fotogramas reales contra lo hablado y autocorrige desajustes o anacronismos.
-                  </span>
-                </span>
-              </label>
-            </div>
-          </fieldset>
+            </fieldset>
+          )}
 
-          {/* Pro editing style, OpenRouter living backgrounds, dual compositions & end-phrase callouts */}
-          <fieldset className="studio-card-subtle space-y-2.5 p-4">
+          {/* Pro editing style, tone, living backgrounds, dual compositions & end-phrase callouts */}
+          <fieldset className="studio-card-subtle space-y-3 p-4">
             <legend className="px-1 font-bold" style={{ color: "var(--ink-primary)" }}>
-              Estilo de edición profesional y composiciones
+              Estilo de edición profesional y tono visual
             </legend>
-            <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-              Por defecto usa el modo <strong>Automático</strong>, que adapta el acabado visual al tono de cada vídeo (documental, editorial o retención dinámica).
-            </p>
+            <div>
+              <label htmlFor="adv-v-tone" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                Tono visual del montaje (guía búsquedas, fondos y fotografía)
+              </label>
+              <input
+                id="adv-v-tone"
+                type="text"
+                value={draft.visual.visual_tone}
+                onChange={(e) =>
+                  onChange({ ...draft, visual: { ...draft.visual, visual_tone: e.target.value } })
+                }
+                className="studio-input mt-1 w-full px-3 py-2 text-sm"
+              />
+            </div>
+
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
               {PRO_EDITING_STYLE_OPTIONS.map((opt) => {
                 const curStyle: ProEditingStyle = draft.visual.pro_editing_style || "auto";
@@ -2089,7 +2279,7 @@ export function ProjectAdvancedConfig({
                   className="mt-0.5"
                 />
                 <span className="text-[12px]">
-                  <strong style={{ color: "var(--ink-primary)" }}>Composiciones dobles (2 imágenes / split-screen)</strong>
+                  <strong style={{ color: "var(--ink-primary)" }}>Composiciones dobles (split-screen)</strong>
                   <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
                     Muestra dos imágenes en paralelo al comparar modelos, datos o perspectivas.
                   </span>
@@ -2108,9 +2298,9 @@ export function ProjectAdvancedConfig({
                   className="mt-0.5"
                 />
                 <span className="text-[12px]">
-                  <strong style={{ color: "var(--ink-primary)" }}>Fichas de datos precisas al final de frase</strong>
+                  <strong style={{ color: "var(--ink-primary)" }}>Fichas de datos al final de frase</strong>
                   <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                    Destaca puntualmente cifras y años literales del audio sin saturar la pantalla.
+                    Destaca cifras y años literales del audio sin saturar la pantalla.
                   </span>
                 </span>
               </label>
@@ -2127,71 +2317,130 @@ export function ProjectAdvancedConfig({
                   className="mt-0.5"
                 />
                 <span className="text-[12px]">
-                  <strong style={{ color: "var(--ink-primary)" }}>Acabado cinematográfico sutil (grano y viñeta)</strong>
+                  <strong style={{ color: "var(--ink-primary)" }}>Acabado cinematográfico sutil</strong>
                   <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                    Unifica texturas de archivo y stock manteniendo subtítulos 100% nítidos.
+                    Unifica texturas de archivo y stock manteniendo subtítulos nítidos.
                   </span>
                 </span>
               </label>
             </div>
           </fieldset>
 
-          {/* Media providers & forbidden stock words */}
-          <fieldset className="studio-card-subtle space-y-2.5 p-4">
-            <legend className="px-1 font-bold" style={{ color: "var(--ink-primary)" }}>
-              Fuentes de vídeo e imagen permitidas
-            </legend>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {ALL_MEDIA_PROVIDERS.map((prov) => {
-                const currentProvs: MediaProviderId[] =
-                  draft.visual.allowed_media_providers && draft.visual.allowed_media_providers.length > 0
-                    ? draft.visual.allowed_media_providers
-                    : ALL_MEDIA_PROVIDERS.map((p) => p.id);
-                const checked = currentProvs.includes(prov.id);
-                return (
-                  <label
-                    key={prov.id}
-                    className="studio-card flex cursor-pointer items-start gap-2.5 p-2.5"
-                    style={{ borderColor: checked ? "var(--ok)" : "var(--border-subtle)" }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={(e) => {
-                        let next = e.target.checked
-                          ? [...currentProvs, prov.id]
-                          : currentProvs.filter((x) => x !== prov.id);
-                        if (next.length === 0) next = ["custom_images"];
-                        onChange({
-                          ...draft,
-                          visual: {
-                            ...draft.visual,
-                            allowed_media_providers: next,
-                            enable_public_domain_archives:
-                              next.includes("wikimedia_commons") || next.includes("internet_archive"),
-                          },
-                        });
-                      }}
-                      className="mt-0.5 h-4 w-4"
-                    />
-                    <div>
-                      <div className="font-semibold" style={{ color: "var(--ink-primary)" }}>{prov.label}</div>
-                      <div className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>{prov.licenseBadge} · {prov.desc}</div>
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-          </fieldset>
+          {showStockSettings && (
+            <>
+              <fieldset className="studio-card-subtle space-y-2.5 p-4">
+                <legend className="px-1 font-bold" style={{ color: "var(--ink-primary)" }}>
+                  Fuentes de vídeo e imagen permitidas
+                </legend>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {ALL_MEDIA_PROVIDERS.map((prov) => {
+                    const currentProvs: MediaProviderId[] =
+                      draft.visual.allowed_media_providers && draft.visual.allowed_media_providers.length > 0
+                        ? draft.visual.allowed_media_providers
+                        : ALL_MEDIA_PROVIDERS.map((p) => p.id);
+                    const checked = currentProvs.includes(prov.id);
+                    return (
+                      <label
+                        key={prov.id}
+                        className="studio-card flex cursor-pointer items-start gap-2.5 p-2.5"
+                        style={{ borderColor: checked ? "var(--ok)" : "var(--border-subtle)" }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            let next = e.target.checked
+                              ? [...currentProvs, prov.id]
+                              : currentProvs.filter((x) => x !== prov.id);
+                            if (next.length === 0) next = ["custom_images"];
+                            onChange({
+                              ...draft,
+                              visual: {
+                                ...draft.visual,
+                                allowed_media_providers: next,
+                                enable_public_domain_archives:
+                                  next.includes("wikimedia_commons") || next.includes("internet_archive"),
+                              },
+                            });
+                          }}
+                          className="mt-0.5 h-4 w-4"
+                        />
+                        <div>
+                          <div className="font-semibold" style={{ color: "var(--ink-primary)" }}>{prov.label}</div>
+                          <div className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>{prov.licenseBadge} · {prov.desc}</div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </fieldset>
 
-          <details className="studio-card-subtle p-4 text-xs">
-            <summary className="cursor-pointer font-bold" style={{ color: "var(--ink-primary)" }}>
-              Opciones avanzadas para carpeta propia (relleno cuando falta una foto)
-            </summary>
-            <div className="mt-3 space-y-2.5">
-              <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                Decide qué hace la IA cuando en «Mi carpeta de fotos» o «Manual + Carpeta» un tramo del audio no tiene ninguna imagen coincidente:
-              </p>
+              <div className="space-y-2">
+                <label htmlFor="adv-bad-stock" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                  Términos excluidos en búsquedas de stock
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id="adv-bad-stock"
+                    type="text"
+                    value={newBadStock}
+                    onChange={(e) => setNewBadStock(e.target.value)}
+                    placeholder="Ej. cartoon, watermark"
+                    className="studio-input flex-1 px-3 py-1.5"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newBadStock.trim()) return;
+                      onChange({
+                        ...draft,
+                        visual: {
+                          ...draft.visual,
+                          forbidden_stock_keywords: [...draft.visual.forbidden_stock_keywords, newBadStock.trim()],
+                        },
+                      });
+                      setNewBadStock("");
+                    }}
+                    className="studio-btn-secondary px-3 py-1.5"
+                  >
+                    Añadir
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {draft.visual.forbidden_stock_keywords.map((kw, i) => (
+                    <span
+                      key={kw + i}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5"
+                      style={{ backgroundColor: "var(--bg-subtle)", color: "var(--ink-primary)" }}
+                    >
+                      {kw}
+                      <button
+                        type="button"
+                        aria-label={`Quitar ${kw}`}
+                        onClick={() =>
+                          onChange({
+                            ...draft,
+                            visual: {
+                              ...draft.visual,
+                              forbidden_stock_keywords: draft.visual.forbidden_stock_keywords.filter((_, idx) => idx !== i),
+                            },
+                          })
+                        }
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          {showFolderFallback && (
+            <div className="studio-card-subtle space-y-2.5 p-4 text-xs">
+              <div className="font-bold" style={{ color: "var(--ink-primary)" }}>
+                Cuando falta una foto en «Solo Mi Carpeta»
+              </div>
               <label className="studio-card flex cursor-pointer items-start gap-2.5 p-2.5">
                 <input
                   type="radio"
@@ -2229,74 +2478,160 @@ export function ProjectAdvancedConfig({
                 />
                 <div>
                   <div className="font-semibold" style={{ color: "var(--ink-primary)" }}>
-                    Completar huecos sin foto con Stock verificado por IA (coherente con época y audio)
+                    Completar huecos sin foto con Stock verificado por IA
                   </div>
                   <div className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                    Usa tus fotos donde encajen y solo busca stock neutro verificado visualmente para los huecos restantes sin conflicto con la época.
+                    Usa tus fotos donde encajen y solo busca stock neutro verificado para los huecos restantes.
                   </div>
                 </div>
               </label>
             </div>
-          </details>
+          )}
 
-          <div className="space-y-2">
-            <label htmlFor="adv-bad-stock" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-              Términos excluidos en búsquedas de stock
-            </label>
-            <div className="flex gap-2">
-              <input
-                id="adv-bad-stock"
-                type="text"
-                value={newBadStock}
-                onChange={(e) => setNewBadStock(e.target.value)}
-                placeholder="Ej. cartoon, watermark"
-                className="studio-input flex-1 px-3 py-1.5"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  if (!newBadStock.trim()) return;
-                  onChange({
-                    ...draft,
-                    visual: {
-                      ...draft.visual,
-                      forbidden_stock_keywords: [...draft.visual.forbidden_stock_keywords, newBadStock.trim()],
-                    },
-                  });
-                  setNewBadStock("");
-                }}
-                className="studio-btn-secondary px-3 py-1.5"
-              >
-                Añadir
-              </button>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {draft.visual.forbidden_stock_keywords.map((kw, i) => (
-                <span
-                  key={kw + i}
-                  className="inline-flex items-center gap-1 rounded px-2 py-0.5"
-                  style={{ backgroundColor: "var(--bg-subtle)", color: "var(--ink-primary)" }}
-                >
-                  {kw}
-                  <button
-                    type="button"
-                    aria-label={`Quitar ${kw}`}
-                    onClick={() =>
+          <details className="studio-card-subtle p-4 text-xs">
+            <summary className="cursor-pointer font-bold" style={{ color: "var(--ink-primary)" }}>
+              Ajuste fino de transiciones, verificación IA{isContentCreation ? " y tiempos" : ""}
+            </summary>
+            <div className="mt-3 space-y-3">
+              <div className="grid gap-2 sm:grid-cols-2">
+                <label className="studio-card flex cursor-pointer items-start gap-2.5 p-2.5">
+                  <input
+                    type="checkbox"
+                    checked={draft.visual.enable_screen_verification_audit ?? true}
+                    onChange={(e) =>
                       onChange({
                         ...draft,
-                        visual: {
-                          ...draft.visual,
-                          forbidden_stock_keywords: draft.visual.forbidden_stock_keywords.filter((_, idx) => idx !== i),
-                        },
+                        visual: { ...draft.visual, enable_screen_verification_audit: e.target.checked },
                       })
                     }
-                  >
-                    <X className="h-3 w-3" aria-hidden="true" />
-                  </button>
-                </span>
-              ))}
+                    className="mt-0.5"
+                  />
+                  <span className="text-[12px]">
+                    <strong style={{ color: "var(--ink-primary)" }}>Auditoría visual subtítulo↔pantalla</strong>
+                    <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                      Verifica fotogramas contra el subtítulo sin borrar nunca tus fotos propias.
+                    </span>
+                  </span>
+                </label>
+                <label className="studio-card flex cursor-pointer items-start gap-2.5 p-2.5">
+                  <input
+                    type="checkbox"
+                    checked={draft.visual.enable_vlm_stock_check ?? true}
+                    onChange={(e) =>
+                      onChange({
+                        ...draft,
+                        visual: { ...draft.visual, enable_vlm_stock_check: e.target.checked },
+                      })
+                    }
+                    className="mt-0.5"
+                  />
+                  <span className="text-[12px]">
+                    <strong style={{ color: "var(--ink-primary)" }}>Filtro VLM en candidatos de stock</strong>
+                    <span className="block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                      Descarta vídeos de stock con personas, vehículos o anacronismos.
+                    </span>
+                  </span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="flex cursor-pointer items-center gap-2 font-semibold" style={{ color: "var(--ink-primary)" }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.visual.enable_smooth_transitions ?? true}
+                    onChange={(e) =>
+                      onChange({
+                        ...draft,
+                        visual: { ...draft.visual, enable_smooth_transitions: e.target.checked },
+                      })
+                    }
+                    className="h-4 w-4"
+                  />
+                  Transiciones suaves entre planos (crossfade)
+                </label>
+                <label className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                  Duración transición ({(draft.visual.transition_sec ?? 0.25).toFixed(2)}s)
+                  <input
+                    type="range"
+                    min={0.1}
+                    max={1.0}
+                    step={0.05}
+                    value={draft.visual.transition_sec ?? 0.25}
+                    onChange={(e) =>
+                      onChange({
+                        ...draft,
+                        visual: { ...draft.visual, transition_sec: Number(e.target.value) },
+                      })
+                    }
+                    className="mt-1 block w-full"
+                  />
+                </label>
+              </div>
+
+              {isContentCreation && (
+                <div className="grid grid-cols-1 gap-3 border-t pt-3 sm:grid-cols-2" style={{ borderColor: "var(--border-subtle)" }}>
+                  <div>
+                    <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
+                      Cambio plano Shorts (mín / máx seg)
+                    </span>
+                    <div className="mt-1.5 flex gap-2">
+                      <input
+                        aria-label="Mínimo ritmo Short contenido"
+                        type="number"
+                        step="0.5"
+                        min={1}
+                        value={draft.visual.short_cut_min_sec}
+                        onChange={(e) =>
+                          onChange({ ...draft, visual: { ...draft.visual, short_cut_min_sec: Number(e.target.value) } })
+                        }
+                        className="studio-input w-full px-2.5 py-1.5 tabular-nums"
+                      />
+                      <input
+                        aria-label="Máximo ritmo Short contenido"
+                        type="number"
+                        step="0.5"
+                        min={1.5}
+                        value={draft.visual.short_cut_max_sec}
+                        onChange={(e) =>
+                          onChange({ ...draft, visual: { ...draft.visual, short_cut_max_sec: Number(e.target.value) } })
+                        }
+                        className="studio-input w-full px-2.5 py-1.5 tabular-nums"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
+                      Cambio plano Largos (mín / máx seg)
+                    </span>
+                    <div className="mt-1.5 flex gap-2">
+                      <input
+                        aria-label="Mínimo ritmo Largo contenido"
+                        type="number"
+                        step="0.5"
+                        min={2}
+                        value={draft.visual.long_cut_min_sec}
+                        onChange={(e) =>
+                          onChange({ ...draft, visual: { ...draft.visual, long_cut_min_sec: Number(e.target.value) } })
+                        }
+                        className="studio-input w-full px-2.5 py-1.5 tabular-nums"
+                      />
+                      <input
+                        aria-label="Máximo ritmo Largo contenido"
+                        type="number"
+                        step="0.5"
+                        min={3}
+                        value={draft.visual.long_cut_max_sec}
+                        onChange={(e) =>
+                          onChange({ ...draft, visual: { ...draft.visual, long_cut_max_sec: Number(e.target.value) } })
+                        }
+                        className="studio-input w-full px-2.5 py-1.5 tabular-nums"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
-          </div>
+          </details>
         </div>
       </div>
     </div>

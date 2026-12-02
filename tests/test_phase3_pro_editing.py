@@ -502,10 +502,10 @@ def test_regressed_style_anecdote_duplicate_split_and_neutral_mixed(tmp_path: Pa
         _make_clip("full_content"),
     )["id"] == "documentary_cinematic"
 
-    # 2) Anecdote guard rejects INGENIERO DALTONICO.PNG on serious narration, allows when literal
-    dalton = {"filename": "INGENIERO DALTONICO.PNG", "title": "Ingeniero daltonico", "visual_description": ""}
+    # 2) Anecdote guard rejects humor_anecdote photos on serious narration, allows when literal
+    dalton = {"filename": "CARICATURA_ESCENA.PNG", "title": "Escena humorística", "visual_description": "", "shot_kind": "humor_anecdote"}
     assert _is_out_of_context_anecdote_photo(dalton, "Ninguna de esas tres cosas es verdad.") is True
-    assert _is_out_of_context_anecdote_photo(dalton, "El ingeniero era daltónico y pintaba los cables.") is False
+    assert _is_out_of_context_anecdote_photo(dalton, "Contó una anécdota muy curiosa con humor.") is False
 
     # 3) Duplicate subject detection rejects CHINA MAP + MAPA CHINA 2 and J-10 PROTOTIPO 10 + 2
     assert _are_same_subject_pair(tmp_path / "CHINA MAP.jpg", tmp_path / "MAPA CHINA 2.PNG") is True

@@ -257,7 +257,11 @@ def get_review_pool_image(filename: str) -> FileResponse:
 
 
 @router.get("/local-image")
-def get_linked_local_image(request: Request, path: str = Query(...)) -> FileResponse:
+def get_linked_local_image(
+    request: Request,
+    path: str = Query(...),
+    job_id: Optional[str] = Query(default=None),
+) -> FileResponse:
     """Serve a local image file restricted to app directories or explicitly linked review folders."""
     settings = get_settings()
     try:
@@ -280,9 +284,26 @@ def get_linked_local_image(request: Request, path: str = Query(...)) -> FileResp
             allowed_roots.append(Path(folder).resolve())
         except Exception:
             continue
+    by_scope = getattr(request.app.state, "review_linked_folders_by_scope", None) or {}
+    if isinstance(by_scope, dict):
+        for scope_folders in by_scope.values():
+            for folder in (scope_folders or []):
+                try:
+                    allowed_roots.append(Path(folder).resolve())
+                except Exception:
+                    continue
 
     jm = getattr(request.app.state, "job_manager", None)
     if jm is not None:
+        if job_id:
+            try:
+                job_obj = jm.load_job(job_id)
+                j_pf = (getattr(job_obj, "photos_folder_path", None) or "").strip()
+                if j_pf:
+                    jp_res = Path(j_pf).expanduser()
+                    allowed_roots.append((jp_res if jp_res.is_absolute() else settings.base_dir / jp_res).resolve())
+            except Exception:
+                pass
         try:
             for prof in jm.store.list_profiles():
                 pf = (getattr(prof, "photos_folder_path", None) or "").strip()

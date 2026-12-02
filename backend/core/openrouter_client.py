@@ -29,6 +29,9 @@ from backend.models.job import CostMetrics, ModelUsageRecord
 _FALLBACK_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "google/gemini-2.5-flash-lite": (0.10, 0.40),
     "google/gemini-2.5-flash": (0.30, 2.50),
+    "google/gemini-3-flash-preview": (0.50, 3.00),
+    "google/gemini-3.6-flash": (0.75, 3.75),
+    "google/gemini-3.8-flash": (0.825, 4.125),
     "openai/gpt-4o-mini": (0.15, 0.60),
     "openai/gpt-4.1-nano": (0.10, 0.40),
     "openai/gpt-4.1-mini": (0.40, 1.60),
@@ -173,6 +176,8 @@ class OpenRouterClient:
         self._cancel_check = cancel_check
         self._call_log_cb = call_log_cb
         self._telemetry_cb = telemetry_cb
+        self._dead_models: set[str] = set()
+        self._dead_lock = threading.Lock()
         self._pricing_cache: dict[str, tuple[float, float]] = {}
         self._load_pricing_table()
 
@@ -436,11 +441,15 @@ class OpenRouterClient:
         reasoning_budget: Optional[int] = None,
     ) -> dict[str, Any]:
         models = self._candidate_models(role, vision=vision)
+        with self._dead_lock:
+            dead_snap = set(self._dead_models)
+        live_models = [m for m in models if m not in dead_snap] or models
+        primary_model = models[0] if models else ""
         last_error: Optional[Exception] = None
-        for idx_m, model in enumerate(models):
+        for idx_m, model in enumerate(live_models):
             self._raise_if_cancelled()
             try:
-                return self._call_single_model(
+                res = self._call_single_model(
                     model=model,
                     system_prompt=system_prompt,
                     user_content=user_content,
@@ -450,13 +459,43 @@ class OpenRouterClient:
                     stage=stage,
                     reasoning_budget=reasoning_budget,
                 )
+                is_degraded = (
+                    idx_m > 0
+                    and any(tag in model.lower() for tag in ("lite", "nano"))
+                    and not any(tag in primary_model.lower() for tag in ("lite", "nano"))
+                )
+                if is_degraded:
+                    if self._telemetry_cb is not None:
+                        try:
+                            self._telemetry_cb(
+                                {
+                                    "type": "qa_alert",
+                                    "stage": stage or role,
+                                    "message": f"Modelo degradado de {primary_model} a {model}",
+                                    "ts": datetime.now(timezone.utc).isoformat(),
+                                }
+                            )
+                        except Exception:
+                            pass
+                    if self._call_log_cb is not None:
+                        try:
+                            self._call_log_cb(
+                                f"AVISO: Modelo '{primary_model}' no disponible; ejecutado con modelo reducido '{model}'."
+                            )
+                        except Exception:
+                            pass
+                return res
             except Exception as exc:
                 self._raise_if_cancelled()
                 last_error = exc
                 msg = str(exc).lower()
                 if "401" in msg or "invalid api key" in msg or "unauthorized" in msg:
                     raise RuntimeError(f"Error de autenticación en OpenRouter: {exc}") from exc
-                if self._telemetry_cb is not None and idx_m + 1 < len(models):
+                if "404" in msg or "no longer available" in msg or "not a valid model" in msg:
+                    with self._dead_lock:
+                        self._dead_models.add(model)
+                next_model = live_models[idx_m + 1] if idx_m + 1 < len(live_models) else None
+                if self._telemetry_cb is not None and next_model:
                     try:
                         self._telemetry_cb(
                             {
@@ -464,17 +503,17 @@ class OpenRouterClient:
                                 "role": role,
                                 "stage": stage or role,
                                 "from_model": model,
-                                "to_model": models[idx_m + 1],
+                                "to_model": next_model,
                                 "error": str(exc)[:300],
                                 "ts": datetime.now(timezone.utc).isoformat(),
                             }
                         )
                     except Exception:
                         pass
-                if self._call_log_cb is not None and idx_m + 1 < len(models):
+                if self._call_log_cb is not None and next_model:
                     try:
                         self._call_log_cb(
-                            f"Fallback OpenRouter ({role}): {model} falló ({str(exc)[:90]}), probando {models[idx_m + 1]}"
+                            f"Fallback OpenRouter ({role}): {model} falló ({str(exc)[:90]}), probando {next_model}"
                         )
                     except Exception:
                         pass

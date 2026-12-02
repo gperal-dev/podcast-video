@@ -39,6 +39,7 @@ import type {
   PodcasterProfile,
   ReviewPoolItem,
   ShoppingListResponse,
+  ShotAlternative,
   ShotReviewStatus,
   StockSearchResult,
   StoryboardShot,
@@ -306,20 +307,6 @@ export function ReviewInboxPage({
   const [subtitleEdits, setSubtitleEdits] = useState<Record<number, string>>({});
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  const loadPool = async () => {
-    try {
-      const res = await api.getReviewPool();
-      setPoolItems(res.items || []);
-      setLinkedFolders(res.linked_folders || []);
-    } catch {
-      /* ignore */
-    }
-  };
-
-  useEffect(() => {
-    loadPool();
-  }, [awaitingJobs.length]);
-
   useEffect(() => {
     const needIds = awaitingJobs
       .filter(
@@ -459,6 +446,28 @@ export function ReviewInboxPage({
     () => pendingVideos.find((v) => v.vKey === selectedVideoKey) || pendingVideos[0] || null,
     [pendingVideos, selectedVideoKey],
   );
+
+  const activeProfileId = useMemo(
+    () =>
+      projectFilter !== "all"
+        ? projectFilter
+        : activeVideoEntry?.job.profile_id || awaitingJobs[0]?.profile_id || undefined,
+    [projectFilter, activeVideoEntry?.job.profile_id, awaitingJobs],
+  );
+
+  const loadPool = async () => {
+    try {
+      const res = await api.getReviewPool(undefined, activeProfileId);
+      setPoolItems(res.items || []);
+      setLinkedFolders(res.linked_folders || []);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  useEffect(() => {
+    loadPool();
+  }, [awaitingJobs.length, activeProfileId]);
 
   useEffect(() => {
     if (!activeVideoEntry) {
@@ -804,6 +813,32 @@ export function ReviewInboxPage({
     }
   };
 
+  const handleApplyAlternative = async (
+    job: JobState,
+    clip: ClipCandidate,
+    shot: StoryboardShot,
+    alt: ShotAlternative
+  ) => {
+    const key = `${job.job_id}::${clip.id}::${shot.id}`;
+    setBusyKey(key);
+    try {
+      const updated = await api.assignShotFromPath({
+        job_id: job.job_id,
+        clip_id: clip.id,
+        shot_id: shot.id,
+        abs_path: alt.abs_path,
+        title: alt.title || alt.filename,
+        match_score: alt.match_score,
+      });
+      onJobUpdated(updated);
+      onAnnounce(`Alternativa «${alt.title || alt.filename}» aplicada.`);
+    } catch (err) {
+      onAnnounce(err instanceof Error ? err.message : "No se pudo aplicar la alternativa.");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const currentSubtitleInPreview = useMemo(() => {
     if (!activeVideoEntry) return "";
     const lines = activeVideoEntry.clip.subtitle_lines || [];
@@ -836,6 +871,7 @@ export function ReviewInboxPage({
         overwriteGreen: false,
         jobIds: target ? [target.jobId] : undefined,
         clipIds: target ? [target.clipId] : undefined,
+        profileId: activeProfileId,
       });
       setPoolItems(res.pool || []);
       for (const j of res.jobs || []) {
@@ -879,6 +915,7 @@ export function ReviewInboxPage({
         overwrite_green: false,
         job_ids: target ? [target.jobId] : undefined,
         clip_ids: target ? [target.clipId] : undefined,
+        profile_id: activeProfileId,
       });
       setPoolItems(res.pool || []);
       for (const j of res.jobs || []) {
@@ -901,7 +938,7 @@ export function ReviewInboxPage({
   const handleRemovePoolItem = async (absPath: string) => {
     setPoolBusy(true);
     try {
-      const res = await api.removeReviewPoolItem(absPath);
+      const res = await api.removeReviewPoolItem(absPath, activeProfileId);
       setPoolItems(res.pool || []);
       setLinkedFolders(res.linked_folders || []);
       onAnnounce("Imagen eliminada del banco.");
@@ -915,7 +952,7 @@ export function ReviewInboxPage({
   const handleRemovePoolFolder = async (prefix: string[]) => {
     setPoolBusy(true);
     try {
-      const res = await api.removeReviewPoolFolder(prefix);
+      const res = await api.removeReviewPoolFolder(prefix, activeProfileId);
       setPoolItems(res.pool || []);
       setLinkedFolders(res.linked_folders || []);
       onAnnounce(`Carpeta «${prefix[prefix.length - 1]}» quitada del banco.`);
@@ -2361,7 +2398,7 @@ export function ReviewInboxPage({
           : shot.source_type === "stock_video" || shot.source_type === "stock_photo" || shot.source_type === "archive_media"
             ? `Stock (${shot.stock_query || "contextual"})`
             : shot.source_type;
-    const badge =
+    const rawBadge =
       (shot.ai_decision_badge || "").trim() ||
       (status === "green"
         ? "Máxima fiabilidad"
@@ -2370,6 +2407,10 @@ export function ReviewInboxPage({
             ? "Fallo de verificación (revisar)"
             : "Sin imagen asignada"
           : "Revisión recomendada");
+    const badge =
+      typeof shot.match_score === "number" && shot.match_score > 0 && !rawBadge.includes("%")
+        ? `${rawBadge} (${Math.round(shot.match_score)}%)`
+        : rawBadge;
     const detail = (shot.ai_decision_detail || shot.review_note || "").trim();
     const dotColor = status === "green" ? "#16A34A" : status === "red" ? "#DC2626" : "#D97706";
     const badgeBg =
@@ -2424,6 +2465,98 @@ export function ReviewInboxPage({
           )}
         </div>
       </details>
+    );
+  };
+
+  const renderSuggestedAlternatives = (
+    job: JobState,
+    clip: ClipCandidate,
+    shot: StoryboardShot,
+    status: ShotReviewStatus
+  ) => {
+    const alts = (shot.suggested_alternatives || []).slice(0, 2);
+    if (status === "green" || alts.length === 0) return null;
+    const key = `${job.job_id}::${clip.id}::${shot.id}`;
+    const isBusy = busyKey === key;
+
+    return (
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="mt-2 rounded-md border px-2.5 py-2 text-[11px]"
+        style={{
+          borderColor: "var(--border-subtle)",
+          backgroundColor: "var(--bg-surface)",
+        }}
+      >
+        <div
+          className="mb-1.5 text-[10px] font-bold tracking-wide uppercase"
+          style={{ color: "var(--ink-muted)" }}
+        >
+          Otras opciones sugeridas
+        </div>
+        <div className="flex flex-col gap-1.5">
+          {alts.map((alt, idx) => {
+            const label = alt.title || alt.filename || `Opción ${idx + 1}`;
+            const pct = typeof alt.match_score === "number" && alt.match_score > 0 ? Math.round(alt.match_score) : null;
+            const tooltip = [alt.folder_context, label, alt.reason].filter(Boolean).join(" · ");
+            return (
+              <div
+                key={`${alt.photo_id || alt.abs_path}-${idx}`}
+                title={tooltip}
+                className="flex items-center gap-2 rounded border px-1.5 py-1"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  backgroundColor: "var(--bg-subtle)",
+                }}
+              >
+                <img
+                  src={api.localImageUrl(alt.abs_path, job.job_id)}
+                  alt={label}
+                  className="h-9 w-12 shrink-0 rounded object-cover"
+                  loading="lazy"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1">
+                    <span className="truncate font-semibold" style={{ color: "var(--ink-primary)" }}>
+                      {label}
+                    </span>
+                    {pct !== null && (
+                      <span
+                        className="shrink-0 rounded px-1 py-0.5 text-[9.5px] font-bold tabular-nums"
+                        style={{
+                          backgroundColor: pct >= 88 ? "rgba(22, 163, 74, 0.14)" : "rgba(217, 119, 6, 0.14)",
+                          color: pct >= 88 ? "#15803D" : "#B45309",
+                        }}
+                      >
+                        {pct}%
+                      </span>
+                    )}
+                  </div>
+                  {(alt.folder_context || alt.reason) && (
+                    <div className="truncate text-[10px]" style={{ color: "var(--ink-muted)" }}>
+                      {alt.folder_context ? `${alt.folder_context} · ` : ""}
+                      {alt.reason}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => handleApplyAlternative(job, clip, shot, alt)}
+                  className="shrink-0 rounded px-2 py-1 text-[10px] font-bold transition-opacity disabled:opacity-50"
+                  style={{
+                    backgroundColor: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--ink-primary)",
+                  }}
+                >
+                  Usar
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
     );
   };
 
@@ -3201,6 +3334,7 @@ export function ReviewInboxPage({
                                 </div>
                                 {renderShotPresentationEditor(job, clip, shot, true)}
                                 {renderAiDecisionDropdown(shot, status)}
+                                {renderSuggestedAlternatives(job, clip, shot, status)}
                               </article>
                             );
                           })}
@@ -3521,6 +3655,7 @@ export function ReviewInboxPage({
                           </div>
                         </div>
                         {renderAiDecisionDropdown(sh, st)}
+                        {renderSuggestedAlternatives(activeVideoEntry.job, activeVideoEntry.clip, sh, st)}
                       </div>
                     );
                   })}

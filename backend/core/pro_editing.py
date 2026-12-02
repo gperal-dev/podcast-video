@@ -139,7 +139,7 @@ def resolve_pro_editing_style(
 
     if bool(bible.get("prefer_historical_archive")) or any(
         k in content_blob
-        for k in ("histori", "guerra", "aviaci", "caza", "militar", "documental", "misterio", "crimen", "geopol", "épica", "epica")
+        for k in ("histori", "guerra", "militar", "documental", "misterio", "crimen", "geopol", "épica", "epica", "biograf", "archivo")
     ):
         return {**PRO_STYLE_PRESETS["documentary_cinematic"], "id": "documentary_cinematic"}
 
@@ -171,13 +171,13 @@ def build_living_backdrop_prompt(
     style_id = str(style_cfg.get("id") or "documentary_cinematic")
     blob = f"{topic} {era} {getattr(profile.visual, 'visual_tone', '')}".lower()
 
-    if any(k in blob for k in ("aviaci", "caza", "vuelo", "aéreo", "aereo", "jet", "avión", "avion")):
-        scene = "dramatic high-altitude sunlit storm clouds and atmospheric sky mist at golden twilight"
-    elif any(k in blob for k in ("mar", "océano", "oceano", "naval", "barco", "submarino")):
+    if any(k in blob for k in ("cielo", "nube", "espacio", "cosmos", "altura", "horizonte")):
+        scene = "dramatic high-altitude sunlit clouds and atmospheric horizon mist at golden twilight"
+    elif any(k in blob for k in ("mar", "océano", "oceano", "naval", "agua", "costa")):
         scene = "deep moody ocean horizon mist and soft twilight sky reflections with subtle fog"
     elif any(k in blob for k in ("histori", "guerra", "antigu", "medieval", "siglo", "imperio", "archivo")):
         scene = "atmospheric misty historical horizon, aged stone haze and muted dramatic twilight clouds"
-    elif any(k in blob for k in ("tecnolog", "ciencia", "futur", "ia", "software", "datos", "espacio")) or style_id == "modern_editorial":
+    elif any(k in blob for k in ("tecnolog", "ciencia", "futur", "ia", "software", "datos", "digital")) or style_id == "modern_editorial":
         scene = "dark sleek ambient studio light bokeh gradients in deep midnight blue and cyan atmospheric haze"
     elif style_id == "dynamic_retention":
         scene = "deep nocturnal indigo gradient with subtle warm golden volumetric light rays and dark clouds"
@@ -185,8 +185,7 @@ def build_living_backdrop_prompt(
         scene = "warm cinematic dusk sky with drifting dark clouds, subtle mist and atmospheric light shafts"
 
     era_note = f", period atmosphere: {era}" if era else ""
-    topic_note = f" (inspired by mood of: {topic[:70]})" if topic else ""
-    return f"{scene}{era_note}{topic_note}"
+    return f"{scene}{era_note}, empty atmospheric background with no people, no vehicles, no text"
 
 
 def render_procedural_living_backdrop(

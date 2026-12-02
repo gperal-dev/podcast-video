@@ -16,12 +16,18 @@ from PIL import Image, ImageDraw, ImageOps
 
 from backend.config import Settings, get_settings
 from backend.core.archive_fetcher import ArchiveFetcher, is_strictly_public_domain
-from backend.core.fs_utils import atomic_replace, atomic_write_text
+from backend.core.fs_utils import atomic_replace, atomic_write_text, read_text_with_retry
 from backend.core.openrouter_client import OpenRouterClient
 from backend.models.profile import AspectRatio, DEFAULT_MEDIA_PROVIDERS
 
 
 _CACHE_LOCK = threading.Lock()
+_AMBIENT_REJECT_TERMS_RE = re.compile(
+    r"\b(?:person|people|man|woman|boy|girl|face|portrait|hand|hands|finger|crowd|office|meeting|"
+    r"laptop|computer|monitor|screen|chart|graph|dashboard|car|truck|plane|jet|fighter|aircraft|"
+    r"helicopter|ship|tank|soldier|military|weapon|gun|cockpit|rocket|robot|selfie|speaker|microphone)\b",
+    re.IGNORECASE,
+)
 
 
 def _target_orientation(aspect: AspectRatio) -> str:
@@ -97,9 +103,11 @@ class StockFetcher:
         self,
         settings: Optional[Settings] = None,
         episode_scope: Optional[str] = None,
+        profile_id: Optional[str] = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.episode_scope = (episode_scope or "").strip() or None
+        self.profile_id = (profile_id or "").strip() or None
         self.cache_dir = self.settings.cache_stock_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.cache_dir / "index.json"
@@ -109,7 +117,7 @@ class StockFetcher:
     def _load_index(self) -> dict[str, dict[str, Any]]:
         if self.index_path.exists():
             try:
-                data = json.loads(self.index_path.read_text(encoding="utf-8"))
+                data = json.loads(read_text_with_retry(self.index_path, encoding="utf-8") if hasattr(atomic_write_text, "__call__") else self.index_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     return data
             except Exception:
@@ -127,18 +135,25 @@ class StockFetcher:
         used_ids: set[str],
         allowed_providers: Optional[set[str]] = None,
         episode_scope: Optional[str] = None,
+        profile_id: Optional[str] = None,
+        require_ambient_neutral: bool = False,
     ) -> Optional[tuple[str, Path, Optional[dict[str, Any]]]]:
         tokens = set(re.findall(r"[a-z0-9]+", query.lower()))
         best_score = 0
         best_hit: Optional[tuple[str, Path, Optional[dict[str, Any]]]] = None
         allowed = allowed_providers or set(DEFAULT_MEDIA_PROVIDERS)
         active_scope = (episode_scope if episode_scope is not None else self.episode_scope) or None
+        active_profile_id = (profile_id if profile_id is not None else self.profile_id) or None
 
         with _CACHE_LOCK:
             for asset_id, meta in self._index.items():
                 if asset_id in used_ids:
                     continue
                 if active_scope is not None and meta.get("episode_scope") != active_scope:
+                    continue
+                if active_profile_id is not None and meta.get("profile_id") and meta.get("profile_id") != active_profile_id:
+                    continue
+                if require_ambient_neutral and not bool(meta.get("is_ambient_neutral", False)):
                     continue
                 prov = str(meta.get("provider") or "pexels")
                 if prov not in allowed:
@@ -257,8 +272,11 @@ class StockFetcher:
         height: int,
         audit: Optional[dict[str, Any]] = None,
         episode_scope: Optional[str] = None,
+        profile_id: Optional[str] = None,
+        is_ambient_neutral: bool = False,
     ) -> Path:
         active_scope = (episode_scope if episode_scope is not None else self.episode_scope) or None
+        active_profile_id = (profile_id if profile_id is not None else self.profile_id) or None
         with _CACHE_LOCK:
             entry: dict[str, Any] = {
                 "provider": provider,
@@ -268,9 +286,12 @@ class StockFetcher:
                 "filename": filename,
                 "width": width,
                 "height": height,
+                "is_ambient_neutral": bool(is_ambient_neutral),
             }
             if active_scope is not None:
                 entry["episode_scope"] = active_scope
+            if active_profile_id is not None:
+                entry["profile_id"] = active_profile_id
             if audit:
                 entry["audit"] = audit
             self._index[asset_id] = entry
@@ -582,10 +603,9 @@ class StockFetcher:
         )
 
         ambient_rule = (
-            "\nMODO AMBIENTE NEUTRO (MIXTO) ESTRICTO: En este modo SOLO puedes aceptar escenas ambientales neutras SIN sujetos problemáticos "
-            "(nubes en movimiento, cielo dramático, niebla, horizontes, paisajes, luces bokeh o arquitectura neutra coherente con la época y el tono). "
-            "RECHAZA OBLIGATORIAMENTE (selected=0) cualquier candidato que muestre aviones/vehículos específicos, escenas bélicas de archivo, "
-            "gráficos/pantallas de datos modernos, oficinas actuales, personas reconocibles en primer plano o marcas de agua.\n"
+            "\nMODO AMBIENTE NEUTRO (MIXTO) ESTRICTO: Un buen plano neutro DEBE ser atemporal o encajar con la época del vídeo, SIN NINGUNA persona visible y SIN objetos protagonistas.\n"
+            "- SOLO acepta escenas limpias y vacías: nubes en movimiento, cielo dramático, niebla, horizontes, océano/paisajes vacíos, arquitectura/piedra vacía sin carteles modernos o luces bokeh abstractas coherentes con la época y el tono hablado.\n"
+            "- RECHAZA OBLIGATORIAMENTE (selected=0) cualquier candidato que muestre: personas, rostros, siluetas humanas, manos, multitudes, vehículos/naves/maquinaria específica, armas, gráficos, pantallas/monitores, oficinas modernas o marcas de agua.\n"
             if ambient_only
             else ""
         )
@@ -627,6 +647,8 @@ class StockFetcher:
         orientation: str,
         episode_scope: Optional[str] = None,
     ) -> Optional[tuple[str, Path, str, Optional[dict[str, Any]]]]:
+        is_ambient_neutral = bool(cand.get("_is_ambient_neutral", False))
+        profile_id = cand.get("_profile_id")
         if cand["provider"] in ("wikimedia_commons", "internet_archive"):
             res = self.archive_fetcher.download_verified_candidate(
                 cand,
@@ -647,6 +669,8 @@ class StockFetcher:
                 int(cand["height"]),
                 audit=audit,
                 episode_scope=episode_scope,
+                profile_id=profile_id,
+                is_ambient_neutral=is_ambient_neutral,
             )
             return aid, path, mtype, audit
 
@@ -682,6 +706,8 @@ class StockFetcher:
                 int(cand["height"]),
                 audit=audit,
                 episode_scope=episode_scope,
+                profile_id=profile_id,
+                is_ambient_neutral=is_ambient_neutral,
             )
             return aid, dest, cand["media_type"], audit
         return None
@@ -702,6 +728,7 @@ class StockFetcher:
         episode_scope: Optional[str] = None,
         contextual_broll_query: str = "",
         ambient_only: bool = False,
+        profile_id: Optional[str] = None,
     ) -> Optional[tuple[str, Path, str, Optional[dict[str, Any]]]]:
         """Fetch an orientation-strict HD asset from allowed providers, verified for free license & VLM relevance."""
         used = used_ids if used_ids is not None else set()
@@ -720,10 +747,11 @@ class StockFetcher:
             allow_archive = False
         archive_providers = active_providers & {"wikimedia_commons", "internet_archive"}
         vlm_checks = 0
-        max_vlm_checks = 2
+        max_vlm_checks = 4 if ambient_only else 2
         effective_scope = episode_scope if episode_scope is not None else self.episode_scope
+        effective_profile_id = (profile_id if profile_id is not None else self.profile_id) or None
 
-        # 0. Always check verified HD local cache first ($0.00, deduplicated by used_ids and scoped by episode)
+        # 0. Always check verified HD local cache first ($0.00, deduplicated by used_ids and scoped by episode + profile)
         cache_types = ["photo", "video"] if prefer_type == "archive_media" else [("photo" if prefer_type == "photo" else "video")]
         if clean_query:
             for ctype in cache_types:
@@ -734,6 +762,8 @@ class StockFetcher:
                     used,
                     allowed_providers=active_providers,
                     episode_scope=effective_scope,
+                    profile_id=effective_profile_id,
+                    require_ambient_neutral=ambient_only,
                 )
                 if hit0:
                     used.add(hit0[0])
@@ -761,7 +791,13 @@ class StockFetcher:
                     else:
                         chosen = None
                 if chosen is not None:
-                    dl = self._download_candidate(chosen, clean_query, orientation, episode_scope=effective_scope)
+                    chosen = {**chosen, "_is_ambient_neutral": ambient_only, "_profile_id": effective_profile_id}
+                    dl = self._download_candidate(
+                        chosen,
+                        clean_query,
+                        orientation,
+                        episode_scope=effective_scope,
+                    )
                     if dl:
                         used.add(dl[0])
                         return dl
@@ -777,7 +813,11 @@ class StockFetcher:
             queries_to_try.append(" ".join(words[:3]))
         if ctx_broll_q and ctx_broll_q not in queries_to_try:
             queries_to_try.append(ctx_broll_q)
-        if fallback_q not in queries_to_try:
+        if ambient_only:
+            for nq in ("misty dark sky clouds empty", "foggy atmospheric horizon dusk empty"):
+                if nq not in queries_to_try:
+                    queries_to_try.append(nq)
+        elif fallback_q not in queries_to_try:
             queries_to_try.append(fallback_q)
 
         tried: set[str] = set()
@@ -789,7 +829,7 @@ class StockFetcher:
                 continue
             tried.add(q)
 
-            # Check local HD cache on shortened/fallback queries too (strictly scoped by episode)
+            # Check local HD cache on shortened/fallback queries too (strictly scoped by episode + profile)
             mtype = "photo" if prefer_type == "photo" else "video"
             hit = self._find_cached_asset(
                 q,
@@ -798,6 +838,8 @@ class StockFetcher:
                 used,
                 allowed_providers=active_providers,
                 episode_scope=effective_scope,
+                profile_id=effective_profile_id,
+                require_ambient_neutral=ambient_only,
             )
             if hit:
                 used.add(hit[0])
@@ -821,7 +863,7 @@ class StockFetcher:
                 if allow_pixabay and len(cands) < 3:
                     cands.extend(self._collect_pixabay_photos(q, orientation, used, forbidden))
 
-            if not cands and archive_providers:
+            if not cands and archive_providers and not ambient_only:
                 cands.extend(
                     self.archive_fetcher.search_candidates(
                         q,
@@ -830,6 +872,11 @@ class StockFetcher:
                         allowed_providers=archive_providers,
                     )
                 )
+
+            if ambient_only and cands:
+                cands = [
+                    c for c in cands if not _AMBIENT_REJECT_TERMS_RE.search(str(c.get("label") or ""))
+                ]
 
             if not cands:
                 continue
@@ -840,7 +887,7 @@ class StockFetcher:
                     cands, q, spoken_context, bible, llm, ambient_only=ambient_only
                 )
                 if picked is None:
-                    if archive_providers and bible.get("prefer_historical_archive"):
+                    if not ambient_only and archive_providers and bible.get("prefer_historical_archive"):
                         arch_fb = self.archive_fetcher.search_candidates(
                             refined_q or q,
                             aspect_ratio,
@@ -849,7 +896,7 @@ class StockFetcher:
                         )
                         if arch_fb:
                             dl_arch = self._download_candidate(
-                                arch_fb[0],
+                                {**arch_fb[0], "_is_ambient_neutral": False, "_profile_id": effective_profile_id},
                                 refined_q or q,
                                 orientation,
                                 episode_scope=effective_scope,
@@ -862,11 +909,23 @@ class StockFetcher:
                         continue
                     if idx < len(queries_to_try) or ambient_only:
                         continue
-                chosen = picked or cands[0]
+                chosen = picked if ambient_only else (picked or cands[0])
+            elif ambient_only and enable_vlm and llm:
+                # Never bypass VLM with an unverified cands[0] when ambient_only=True
+                continue
             else:
                 chosen = cands[0]
 
-            dl = self._download_candidate(chosen, q, orientation, episode_scope=effective_scope)
+            if chosen is None:
+                continue
+
+            chosen = {**chosen, "_is_ambient_neutral": ambient_only, "_profile_id": effective_profile_id}
+            dl = self._download_candidate(
+                chosen,
+                q,
+                orientation,
+                episode_scope=effective_scope,
+            )
             if dl:
                 used.add(dl[0])
                 return dl

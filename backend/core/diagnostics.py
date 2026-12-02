@@ -14,31 +14,35 @@ from backend.config import Settings, get_settings, update_env_key
 
 
 FAST_MODEL_FALLBACKS = [
-    "google/gemini-2.5-flash",
-    "google/gemini-2.5-flash-lite",
     "openai/gpt-4.1-mini",
+    "google/gemini-3-flash-preview",
+    "google/gemini-3.6-flash",
     "openai/gpt-4o-mini",
+    "google/gemini-2.5-flash-lite",
     "deepseek/deepseek-v3.2",
 ]
 
 EDITORIAL_MODEL_FALLBACKS = [
     "deepseek/deepseek-v3.2",
-    "google/gemini-2.5-flash",
-    "deepseek/deepseek-chat-v3-0324",
     "openai/gpt-4.1-mini",
+    "google/gemini-3-flash-preview",
+    "deepseek/deepseek-chat-v3-0324",
 ]
 
 EDITORIAL_STRONG_MODEL_FALLBACKS = [
-    "google/gemini-2.5-flash",
     "openai/gpt-4.1-mini",
+    "google/gemini-3.6-flash",
+    "google/gemini-3-flash-preview",
     "deepseek/deepseek-v3.2",
     "openai/gpt-4.1",
 ]
 
 VISION_MODEL_FALLBACKS = [
-    "google/gemini-2.5-flash-lite",
-    "google/gemini-2.5-flash",
+    "openai/gpt-4.1-mini",
+    "google/gemini-3-flash-preview",
+    "google/gemini-3.6-flash",
     "openai/gpt-4o-mini",
+    "google/gemini-2.5-flash-lite",
 ]
 
 

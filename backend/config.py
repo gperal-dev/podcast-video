@@ -129,9 +129,9 @@ class Settings(BaseModel):
     frontend_dist_dir: Path = BASE_DIR / "frontend" / "dist"
 
     openrouter_api_key: str = ""
-    openrouter_model_fast: str = "google/gemini-2.5-flash-lite"
+    openrouter_model_fast: str = "openai/gpt-4.1-mini"
     openrouter_model_editorial: str = "deepseek/deepseek-v3.2"
-    openrouter_model_editorial_strong: str = "google/gemini-2.5-flash"
+    openrouter_model_editorial_strong: str = "openai/gpt-4.1-mini"
     openrouter_model_image: str = "google/gemini-2.5-flash-image"
 
     pexels_api_key: str = ""
@@ -200,9 +200,9 @@ def load_settings() -> Settings:
     settings = Settings(
         env_file=env_path,
         openrouter_api_key=values.get("OPENROUTER_API_KEY", ""),
-        openrouter_model_fast=values.get("OPENROUTER_MODEL_FAST") or "google/gemini-2.5-flash-lite",
+        openrouter_model_fast=values.get("OPENROUTER_MODEL_FAST") or "openai/gpt-4.1-mini",
         openrouter_model_editorial=values.get("OPENROUTER_MODEL_EDITORIAL") or "deepseek/deepseek-v3.2",
-        openrouter_model_editorial_strong=values.get("OPENROUTER_MODEL_EDITORIAL_STRONG") or "google/gemini-2.5-flash",
+        openrouter_model_editorial_strong=values.get("OPENROUTER_MODEL_EDITORIAL_STRONG") or "openai/gpt-4.1-mini",
         openrouter_model_image=values.get("OPENROUTER_MODEL_IMAGE") or "google/gemini-2.5-flash-image",
         pexels_api_key=values.get("PEXELS_API_KEY", ""),
         pixabay_api_key=values.get("PIXABAY_API_KEY", ""),

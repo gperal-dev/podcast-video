@@ -32,7 +32,7 @@ from backend.core.visual_director import (
     scan_user_photos_folder,
 )
 from backend.core.watcher import AUDIO_EXTENSIONS, FolderWatcher
-from backend.models.job import ContentHookConfig, ExecutionMode, PerformanceMode
+from backend.models.job import ContentHookConfig, ExecutionMode, PerformanceMode, ShotAlternative
 from backend.models.profile import (
     AspectRatio,
     ContentAspectMode,
@@ -158,6 +158,7 @@ class ReviewLinkFolderRequest(BaseModel):
     overwrite_green: bool = False
     job_ids: Optional[list[str]] = None
     clip_ids: Optional[list[str]] = None
+    profile_id: Optional[str] = None
 
 
 class ReviewAutoAssignRequest(BaseModel):
@@ -166,14 +167,17 @@ class ReviewAutoAssignRequest(BaseModel):
     folder_prefix: Optional[list[str]] = None
     overwrite_yellow: bool = True
     overwrite_green: bool = False
+    profile_id: Optional[str] = None
 
 
 class ReviewRemoveItemRequest(BaseModel):
     abs_path: str
+    profile_id: Optional[str] = None
 
 
 class ReviewRemoveFolderRequest(BaseModel):
     folder_tree_prefix: list[str]
+    profile_id: Optional[str] = None
 
 
 class BulkShotTarget(BaseModel):
@@ -193,6 +197,7 @@ class ReviewAssignFromPathRequest(BaseModel):
     shot_id: str
     abs_path: str
     title: Optional[str] = None
+    match_score: Optional[int] = None
 
 
 class ReviewShoppingListRequest(BaseModel):
@@ -1478,18 +1483,35 @@ def render_review_batch(
     }
 
 
-def _review_pool_dir(jm: JobManager) -> Path:
+def _pool_scope_key(profile_id: Optional[str] = None) -> str:
+    clean = (profile_id or "").strip()
+    if not clean or clean.lower() == "all":
+        return ""
+    return slugify(clean) or clean
+
+
+def _review_pool_root_dir(jm: JobManager) -> Path:
     d = (jm.settings.processing_dir / "_review_pool").resolve()
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
-def _review_manifest_path(jm: JobManager) -> Path:
-    return _review_pool_dir(jm) / "manifest.json"
+def _review_pool_dir(jm: JobManager, profile_id: Optional[str] = None) -> Path:
+    root = _review_pool_root_dir(jm)
+    scope = _pool_scope_key(profile_id)
+    if not scope:
+        return root
+    d = (root / scope).resolve()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
-def _load_review_manifest(jm: JobManager) -> dict[str, Any]:
-    mpath = _review_manifest_path(jm)
+def _review_manifest_path(jm: JobManager, profile_id: Optional[str] = None) -> Path:
+    return _review_pool_dir(jm, profile_id=profile_id) / "manifest.json"
+
+
+def _load_review_manifest(jm: JobManager, profile_id: Optional[str] = None) -> dict[str, Any]:
+    mpath = _review_manifest_path(jm, profile_id=profile_id)
     base: dict[str, Any] = {"linked_folders": [], "hidden_paths": [], "folder_labels": {}}
     if mpath.exists():
         try:
@@ -1505,45 +1527,74 @@ def _load_review_manifest(jm: JobManager) -> dict[str, Any]:
     return base
 
 
-def _save_review_manifest(jm: JobManager, manifest: dict[str, Any]) -> None:
-    mpath = _review_manifest_path(jm)
+def _save_review_manifest(jm: JobManager, manifest: dict[str, Any], profile_id: Optional[str] = None) -> None:
+    mpath = _review_manifest_path(jm, profile_id=profile_id)
     atomic_write_text(mpath, json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _get_linked_review_folders(request: Request, jm: Optional[JobManager] = None) -> list[str]:
+def _get_linked_review_folders(
+    request: Request,
+    jm: Optional[JobManager] = None,
+    profile_id: Optional[str] = None,
+) -> list[str]:
     jm_obj = jm or _jm(request)
-    manifest = _load_review_manifest(jm_obj)
+    scope = _pool_scope_key(profile_id) or "_global"
+    manifest = _load_review_manifest(jm_obj, profile_id=profile_id)
     merged: list[str] = []
     for p in manifest["linked_folders"]:
         if p not in merged:
             merged.append(p)
-    mem_folders = getattr(request.app.state, "review_linked_folders", None) or []
-    for p in mem_folders:
-        sp = str(p)
-        if sp and sp not in merged:
-            merged.append(sp)
-    request.app.state.review_linked_folders = merged
+    if scope == "_global":
+        mem_folders = getattr(request.app.state, "review_linked_folders", None) or []
+        for p in mem_folders:
+            sp = str(p)
+            if sp and sp not in merged:
+                merged.append(sp)
+        request.app.state.review_linked_folders = merged
+    else:
+        by_scope = getattr(request.app.state, "review_linked_folders_by_scope", None) or {}
+        for p in (by_scope.get(scope) or []):
+            sp = str(p)
+            if sp and sp not in merged:
+                merged.append(sp)
+        by_scope[scope] = merged
+        request.app.state.review_linked_folders_by_scope = by_scope
     return merged
 
 
-def _register_linked_review_folder(request: Request, folder_path: Path, jm: Optional[JobManager] = None) -> None:
+def _register_linked_review_folder(
+    request: Request,
+    folder_path: Path,
+    jm: Optional[JobManager] = None,
+    profile_id: Optional[str] = None,
+) -> None:
     jm_obj = jm or _jm(request)
+    scope = _pool_scope_key(profile_id) or "_global"
     res = str(folder_path.resolve())
-    manifest = _load_review_manifest(jm_obj)
+    manifest = _load_review_manifest(jm_obj, profile_id=profile_id)
     if res not in manifest["linked_folders"]:
         manifest["linked_folders"].append(res)
     # Unhide any previously hidden paths inside this freshly linked folder
     manifest["hidden_paths"] = [
         hp for hp in manifest["hidden_paths"] if not Path(hp).resolve().is_relative_to(folder_path.resolve())
     ]
-    _save_review_manifest(jm_obj, manifest)
+    _save_review_manifest(jm_obj, manifest, profile_id=profile_id)
 
-    folders = getattr(request.app.state, "review_linked_folders", None)
-    if folders is None:
-        folders = []
-        request.app.state.review_linked_folders = folders
-    if res not in folders:
-        folders.append(res)
+    if scope == "_global":
+        folders = getattr(request.app.state, "review_linked_folders", None)
+        if folders is None:
+            folders = []
+            request.app.state.review_linked_folders = folders
+        if res not in folders:
+            folders.append(res)
+    else:
+        by_scope = getattr(request.app.state, "review_linked_folders_by_scope", None)
+        if by_scope is None:
+            by_scope = {}
+            request.app.state.review_linked_folders_by_scope = by_scope
+        folders = by_scope.setdefault(scope, [])
+        if res not in folders:
+            folders.append(res)
 
 
 def _is_path_used_in_any_job(jm: JobManager, target_abs: str) -> bool:
@@ -1566,9 +1617,14 @@ def _build_review_pool_list(
     request: Request,
     jm: JobManager,
     extra_folder: Optional[str] = None,
+    profile_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
-    pool_dir = _review_pool_dir(jm)
-    manifest = _load_review_manifest(jm)
+    clean_pid = _pool_scope_key(profile_id)
+    raw_pid = (profile_id or "").strip()
+    is_scoped = bool(clean_pid)
+    pool_root = _review_pool_root_dir(jm)
+    pool_dir = _review_pool_dir(jm, profile_id=profile_id)
+    manifest = _load_review_manifest(jm, profile_id=profile_id)
     hidden_set = set(manifest["hidden_paths"])
     folder_labels: dict[str, str] = manifest.get("folder_labels") or {}
     items: list[dict[str, Any]] = []
@@ -1591,7 +1647,7 @@ def _build_review_pool_list(
         if abs_str in seen_paths or abs_str in hidden_set:
             continue
         seen_paths.add(abs_str)
-        rel_from_pool = fpath.resolve().relative_to(pool_dir).as_posix()
+        rel_from_root = fpath.resolve().relative_to(pool_root).as_posix()
         raw_title = fpath.stem
         clean_title = raw_title.rsplit("_", 1)[0] if len(raw_title) > 8 and "_" in raw_title else raw_title
         clean_title = clean_title.replace("_", " ").replace("-", " ").strip() or fpath.name
@@ -1604,20 +1660,24 @@ def _build_review_pool_list(
 
         items.append(
             {
-                "id": f"pool_{rel_from_pool}",
+                "id": f"pool_{rel_from_root}",
                 "title": clean_title,
                 "filename": fpath.name,
                 "abs_path": abs_str,
-                "preview_url": f"/api/media/review-pool/{urllib.parse.quote(rel_from_pool)}",
+                "preview_url": f"/api/media/review-pool/{urllib.parse.quote(rel_from_root)}",
                 "source": "uploaded",
                 "folder_tree": folder_tree,
                 "group_key": " / ".join(folder_tree),
             }
         )
 
-    # 2. Linked PC folders in Review Inbox AND photos_folder_path of awaiting_review jobs/profiles
-    folder_candidates: list[str] = list(_get_linked_review_folders(request, jm))
-    awaiting_jobs = [j for j in jm.list_jobs() if j.status == "awaiting_review"]
+    # 2. Linked PC folders in Review Inbox AND photos_folder_path of awaiting_review jobs/profiles (scoped when profile_id is set)
+    folder_candidates: list[str] = list(_get_linked_review_folders(request, jm, profile_id=profile_id))
+    awaiting_jobs = [
+        j
+        for j in jm.list_jobs()
+        if j.status == "awaiting_review" and (not is_scoped or j.profile_id == raw_pid)
+    ]
     for job in awaiting_jobs:
         if (job.photos_folder_path or "").strip():
             folder_candidates.append((job.photos_folder_path or "").strip())
@@ -1625,6 +1685,13 @@ def _build_review_pool_list(
             prof_j = jm.store.get_profile(job.profile_id)
             if (prof_j.photos_folder_path or "").strip():
                 folder_candidates.append((prof_j.photos_folder_path or "").strip())
+        except Exception:
+            pass
+    if is_scoped:
+        try:
+            prof_direct = jm.store.get_profile(raw_pid)
+            if (prof_direct.photos_folder_path or "").strip():
+                folder_candidates.append((prof_direct.photos_folder_path or "").strip())
         except Exception:
             pass
     if extra_folder and extra_folder.strip():
@@ -1663,37 +1730,44 @@ def _build_review_pool_list(
 
     # 3. Profile/Episode images + AI/uploaded/downloaded shot assets of awaiting_review jobs
     seen_profs_for_pool: set[str] = set()
+    target_prof_ids = [raw_pid] if is_scoped else []
     for job in awaiting_jobs:
-        if job.profile_id not in seen_profs_for_pool:
-            seen_profs_for_pool.add(job.profile_id)
-            try:
-                prof_obj = jm.store.get_profile(job.profile_id)
-                for pimg in prof_obj.custom_images:
-                    if pimg.display_mode in ("watermark", "outro_cta"):
-                        continue
-                    resolved_p = jm.store.resolve_custom_image_path(prof_obj.id, pimg, None)
-                    if not resolved_p or not resolved_p.exists() or not resolved_p.is_file():
-                        continue
-                    abs_str = str(resolved_p.resolve())
-                    if abs_str in seen_paths or abs_str in hidden_set:
-                        continue
-                    seen_paths.add(abs_str)
-                    ftree = ["Mis imágenes", prof_obj.name]
-                    items.append(
-                        {
-                            "id": pimg.id,
-                            "custom_image_id": pimg.id,
-                            "title": pimg.title or Path(pimg.filename).stem,
-                            "filename": pimg.filename,
-                            "abs_path": abs_str,
-                            "preview_url": f"/api/profiles/{urllib.parse.quote(prof_obj.id)}/images/{urllib.parse.quote(pimg.filename)}",
-                            "source": "profile",
-                            "folder_tree": ftree,
-                            "group_key": " / ".join(ftree),
-                        }
-                    )
-            except Exception:
-                pass
+        if job.profile_id not in target_prof_ids:
+            target_prof_ids.append(job.profile_id)
+    for pid_pool in target_prof_ids:
+        if pid_pool in seen_profs_for_pool:
+            continue
+        seen_profs_for_pool.add(pid_pool)
+        try:
+            prof_obj = jm.store.get_profile(pid_pool)
+            for pimg in prof_obj.custom_images:
+                if pimg.display_mode in ("watermark", "outro_cta"):
+                    continue
+                resolved_p = jm.store.resolve_custom_image_path(prof_obj.id, pimg, None)
+                if not resolved_p or not resolved_p.exists() or not resolved_p.is_file():
+                    continue
+                abs_str = str(resolved_p.resolve())
+                if abs_str in seen_paths or abs_str in hidden_set:
+                    continue
+                seen_paths.add(abs_str)
+                ftree = ["Mis imágenes", prof_obj.name]
+                items.append(
+                    {
+                        "id": pimg.id,
+                        "custom_image_id": pimg.id,
+                        "title": pimg.title or Path(pimg.filename).stem,
+                        "filename": pimg.filename,
+                        "abs_path": abs_str,
+                        "preview_url": f"/api/profiles/{urllib.parse.quote(prof_obj.id)}/images/{urllib.parse.quote(pimg.filename)}",
+                        "source": "profile",
+                        "folder_tree": ftree,
+                        "group_key": " / ".join(ftree),
+                    }
+                )
+        except Exception:
+            pass
+
+    for job in awaiting_jobs:
         ep_dir = jm.episode_images_dir(job.job_id)
         for img in reversed(job.episode_images):
             fpath = (ep_dir / img.filename).resolve()
@@ -1752,9 +1826,9 @@ def _build_review_pool_list(
                     }
                 )
 
-    # 4. Any AI images generated in global ai_previews_dir
+    # 4. Global ai_previews_dir ONLY when unscoped (avoid leaking previews across isolated projects)
     pdir = ai_previews_dir(jm.settings).resolve()
-    if pdir.exists():
+    if not is_scoped and pdir.exists():
         for pf in sorted(pdir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)[:40]:
             if not pf.is_file() or pf.suffix.lower() not in IMAGE_FILE_EXTENSIONS:
                 continue
@@ -1783,11 +1857,12 @@ def _build_review_pool_list(
 def get_review_pool(
     request: Request,
     folder_path: Optional[str] = Query(None),
+    profile_id: Optional[str] = Query(None),
 ) -> dict[str, Any]:
     jm = _jm(request)
     return {
-        "items": _build_review_pool_list(request, jm, extra_folder=folder_path),
-        "linked_folders": _get_linked_review_folders(request, jm),
+        "items": _build_review_pool_list(request, jm, extra_folder=folder_path, profile_id=profile_id),
+        "linked_folders": _get_linked_review_folders(request, jm, profile_id=profile_id),
     }
 
 
@@ -1801,10 +1876,12 @@ async def upload_review_pool_images(
     job_ids_json: Optional[str] = Form(None),
     clip_ids_json: Optional[str] = Form(None),
     relative_paths_json: Optional[str] = Form(None),
+    profile_id: Optional[str] = Form(None),
 ) -> dict[str, Any]:
     jm = _jm(request)
-    pool_dir = _review_pool_dir(jm)
-    manifest = _load_review_manifest(jm)
+    pool_root = _review_pool_root_dir(jm)
+    pool_dir = _review_pool_dir(jm, profile_id=profile_id)
+    manifest = _load_review_manifest(jm, profile_id=profile_id)
     folder_labels: dict[str, str] = manifest.get("folder_labels") or {}
     uploaded_items: list[dict[str, Any]] = []
 
@@ -1853,7 +1930,7 @@ async def upload_review_pool_images(
             continue
 
         abs_str = str(dest.resolve())
-        rel_from_pool = dest.resolve().relative_to(pool_dir).as_posix()
+        rel_from_pool = dest.resolve().relative_to(pool_root).as_posix()
         manifest["hidden_paths"] = [hp for hp in manifest["hidden_paths"] if hp != abs_str]
         uploaded_items.append(
             {
@@ -1867,7 +1944,7 @@ async def upload_review_pool_images(
         )
 
     manifest["folder_labels"] = folder_labels
-    _save_review_manifest(jm, manifest)
+    _save_review_manifest(jm, manifest, profile_id=profile_id)
 
     if not uploaded_items:
         raise HTTPException(status_code=400, detail="No se subieron imágenes válidas.")
@@ -1891,10 +1968,14 @@ async def upload_review_pool_images(
             except Exception:
                 target_clips = None
 
+        raw_pid = (profile_id or "").strip()
+        scope_pid = raw_pid if raw_pid and raw_pid.lower() != "all" else ""
         awaiting = [
             j
             for j in jm.list_jobs()
-            if j.status == "awaiting_review" and (target_ids is None or j.job_id in target_ids)
+            if j.status == "awaiting_review"
+            and (target_ids is None or j.job_id in target_ids)
+            and (not scope_pid or j.profile_id == scope_pid)
         ]
         llm = OpenRouterClient(jm.settings) if (jm.settings.openrouter_api_key or "").strip() else None
         res_assign = auto_assign_review_images(
@@ -1915,7 +1996,7 @@ async def upload_review_pool_images(
     return {
         "uploaded_count": len(uploaded_items),
         "assigned_count": assigned_count,
-        "pool": _build_review_pool_list(request, jm),
+        "pool": _build_review_pool_list(request, jm, profile_id=profile_id),
         "jobs": [j.model_dump(mode="json") for j in jm.list_jobs()],
     }
 
@@ -1937,7 +2018,7 @@ def link_review_pool_folder(
     if not target_dir.exists() or not target_dir.is_dir():
         raise HTTPException(status_code=404, detail=f"Carpeta no encontrada: {raw}")
 
-    _register_linked_review_folder(request, target_dir, jm)
+    _register_linked_review_folder(request, target_dir, jm, profile_id=body.profile_id)
     scanned = scan_user_photos_folder(str(target_dir), jm.settings.base_dir)
     candidates = [
         {
@@ -1952,13 +2033,17 @@ def link_review_pool_folder(
     ]
 
     assigned_count = 0
+    raw_pid = (body.profile_id or "").strip()
+    scope_pid = raw_pid if raw_pid and raw_pid.lower() != "all" else ""
     if body.auto_assign and candidates:
         target_ids = set(body.job_ids) if body.job_ids else None
         target_clips = set(body.clip_ids) if body.clip_ids else None
         awaiting = [
             j
             for j in jm.list_jobs()
-            if j.status == "awaiting_review" and (target_ids is None or j.job_id in target_ids)
+            if j.status == "awaiting_review"
+            and (target_ids is None or j.job_id in target_ids)
+            and (not scope_pid or j.profile_id == scope_pid)
         ]
         llm = OpenRouterClient(jm.settings) if (jm.settings.openrouter_api_key or "").strip() else None
         res_assign = auto_assign_review_images(
@@ -1980,7 +2065,7 @@ def link_review_pool_folder(
         "folder_path": str(target_dir),
         "found_count": len(candidates),
         "assigned_count": assigned_count,
-        "pool": _build_review_pool_list(request, jm),
+        "pool": _build_review_pool_list(request, jm, profile_id=body.profile_id),
         "jobs": [j.model_dump(mode="json") for j in jm.list_jobs()],
     }
 
@@ -1991,13 +2076,13 @@ def remove_review_pool_item(
     body: ReviewRemoveItemRequest,
 ) -> dict[str, Any]:
     jm = _jm(request)
-    pool_dir = _review_pool_dir(jm)
+    pool_dir = _review_pool_dir(jm, profile_id=body.profile_id)
     try:
         resolved = Path(body.abs_path).expanduser().resolve()
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Ruta inválida.") from exc
     abs_str = str(resolved)
-    manifest = _load_review_manifest(jm)
+    manifest = _load_review_manifest(jm, profile_id=body.profile_id)
 
     if resolved.is_relative_to(pool_dir) and resolved.exists() and resolved.is_file():
         if not _is_path_used_in_any_job(jm, abs_str):
@@ -2013,10 +2098,10 @@ def remove_review_pool_item(
         if abs_str not in manifest["hidden_paths"]:
             manifest["hidden_paths"].append(abs_str)
 
-    _save_review_manifest(jm, manifest)
+    _save_review_manifest(jm, manifest, profile_id=body.profile_id)
     return {
-        "pool": _build_review_pool_list(request, jm),
-        "linked_folders": _get_linked_review_folders(request, jm),
+        "pool": _build_review_pool_list(request, jm, profile_id=body.profile_id),
+        "linked_folders": _get_linked_review_folders(request, jm, profile_id=body.profile_id),
     }
 
 
@@ -2030,9 +2115,9 @@ def remove_review_pool_folder(
     if not prefix:
         raise HTTPException(status_code=400, detail="Carpeta vacía.")
 
-    pool_dir = _review_pool_dir(jm)
-    manifest = _load_review_manifest(jm)
-    current_pool = _build_review_pool_list(request, jm)
+    pool_dir = _review_pool_dir(jm, profile_id=body.profile_id)
+    manifest = _load_review_manifest(jm, profile_id=body.profile_id)
+    current_pool = _build_review_pool_list(request, jm, profile_id=body.profile_id)
 
     # If prefix is a single root segment matching a linked folder name, unlink it completely
     if len(prefix) == 1:
@@ -2042,7 +2127,13 @@ def remove_review_pool_folder(
                 continue
             kept_links.append(lf)
         manifest["linked_folders"] = kept_links
-        request.app.state.review_linked_folders = list(kept_links)
+        scope = _pool_scope_key(body.profile_id) or "_global"
+        if scope == "_global":
+            request.app.state.review_linked_folders = list(kept_links)
+        else:
+            by_scope = getattr(request.app.state, "review_linked_folders_by_scope", None) or {}
+            by_scope[scope] = list(kept_links)
+            request.app.state.review_linked_folders_by_scope = by_scope
 
     for item in current_pool:
         ft = list(item.get("folder_tree") or [])
@@ -2071,10 +2162,10 @@ def remove_review_pool_folder(
                 except Exception:
                     pass
 
-    _save_review_manifest(jm, manifest)
+    _save_review_manifest(jm, manifest, profile_id=body.profile_id)
     return {
-        "pool": _build_review_pool_list(request, jm),
-        "linked_folders": _get_linked_review_folders(request, jm),
+        "pool": _build_review_pool_list(request, jm, profile_id=body.profile_id),
+        "linked_folders": _get_linked_review_folders(request, jm, profile_id=body.profile_id),
     }
 
 
@@ -2085,7 +2176,7 @@ def run_review_auto_assign(
 ) -> dict[str, Any]:
     jm = _jm(request)
     req = body or ReviewAutoAssignRequest()
-    pool = _build_review_pool_list(request, jm)
+    pool = _build_review_pool_list(request, jm, profile_id=req.profile_id)
     if req.folder_prefix:
         pref = [str(x).strip() for x in req.folder_prefix if str(x).strip()]
         pool = [
@@ -2111,10 +2202,14 @@ def run_review_auto_assign(
     ]
     target_ids = set(req.job_ids) if req.job_ids else None
     target_clips = set(req.clip_ids) if req.clip_ids else None
+    raw_pid = (req.profile_id or "").strip()
+    scope_pid = raw_pid if raw_pid and raw_pid.lower() != "all" else ""
     awaiting = [
         j
         for j in jm.list_jobs()
-        if j.status == "awaiting_review" and (target_ids is None or j.job_id in target_ids)
+        if j.status == "awaiting_review"
+        and (target_ids is None or j.job_id in target_ids)
+        and (not scope_pid or j.profile_id == scope_pid)
     ]
     llm = OpenRouterClient(jm.settings) if (jm.settings.openrouter_api_key or "").strip() else None
     res_assign = auto_assign_review_images(
@@ -2223,7 +2318,12 @@ def _find_job_clip(jm: JobManager, job_id: str, clip_id: str):
     return job, clip
 
 
-def _resolve_allowed_image_path(request: Request, jm: JobManager, raw_path: str) -> Path:
+def _resolve_allowed_image_path(
+    request: Request,
+    jm: JobManager,
+    raw_path: str,
+    job: Optional[Any] = None,
+) -> Path:
     try:
         target = Path(raw_path).expanduser().resolve()
     except Exception as exc:
@@ -2240,6 +2340,15 @@ def _resolve_allowed_image_path(request: Request, jm: JobManager, raw_path: str)
     ]
     for fld in _get_linked_review_folders(request, jm):
         allowed_roots.append(Path(fld).resolve())
+    if job is not None:
+        j_prof_id = getattr(job, "profile_id", None)
+        if j_prof_id:
+            for fld in _get_linked_review_folders(request, jm, profile_id=j_prof_id):
+                allowed_roots.append(Path(fld).resolve())
+        j_pf = (getattr(job, "photos_folder_path", None) or "").strip()
+        if j_pf:
+            jp_res = Path(j_pf).expanduser()
+            allowed_roots.append((jp_res if jp_res.is_absolute() else jm.settings.base_dir / jp_res).resolve())
     for prof in jm.store.list_profiles():
         pf = (getattr(prof, "photos_folder_path", None) or "").strip()
         if pf:
@@ -2257,19 +2366,66 @@ def assign_shot_from_path(
 ) -> dict[str, Any]:
     jm = _jm(request)
     job, clip, shot = _find_job_clip_shot(jm, body.job_id, body.clip_id, body.shot_id)
-    target = _resolve_allowed_image_path(request, jm, body.abs_path)
+    target = _resolve_allowed_image_path(request, jm, body.abs_path, job=job)
+    target_str = str(target)
+
+    shot.image_history.append(_shot_image_state(shot))
+    del shot.image_history[:-30]
+    shot.image_redo = []
+
+    prev_abs = str(shot.local_media_path or "").strip()
+    prev_was_custom = shot.source_type == "custom_image" and bool(prev_abs)
+    prev_alt: Optional[ShotAlternative] = None
+    if prev_was_custom:
+        try:
+            prev_res = str(Path(prev_abs).resolve())
+        except Exception:
+            prev_res = prev_abs
+        if prev_res != target_str:
+            prev_p = Path(prev_res)
+            prev_alt = ShotAlternative(
+                photo_id=shot.custom_image_id or shot.custom_image_filename or prev_p.stem,
+                abs_path=prev_res,
+                filename=shot.custom_image_filename or prev_p.name,
+                title=prev_p.stem,
+                folder_context=prev_p.parent.name if prev_p.parent.name else "",
+                match_score=int(shot.match_score or 50),
+                reason="Opción anterior reemplazada en revisión",
+            )
+
+    chosen_score = body.match_score
+    remaining_alts: list[ShotAlternative] = []
+    for alt in (shot.suggested_alternatives or []):
+        try:
+            alt_res = str(Path(alt.abs_path).resolve()) if alt.abs_path else ""
+        except Exception:
+            alt_res = str(alt.abs_path or "")
+        if alt_res == target_str:
+            if chosen_score is None:
+                chosen_score = alt.match_score
+            continue
+        remaining_alts.append(alt)
+    if prev_alt is not None:
+        remaining_alts.append(prev_alt)
+    shot.suggested_alternatives = remaining_alts[:2]
 
     label = (body.title or target.stem).strip() or target.name
     shot.source_type = "custom_image"
     shot.custom_image_id = None
     shot.custom_image_filename = target.name
     shot.display_mode = "fullscreen_zoom"
-    shot.local_media_path = str(target)
+    shot.local_media_path = target_str
     shot.stock_asset_id = None
     shot.review_status = "green"
     shot.verification_status = "verified"
     shot.verification_score = 1.0
     shot.verification_note = ""
+    if chosen_score is not None:
+        shot.match_score = max(0, min(100, int(chosen_score)))
+        shot.ai_decision_badge = f"Elegida de sugerencias ({shot.match_score}%)"
+    else:
+        shot.match_score = None
+        shot.ai_decision_badge = "Elegida desde banco"
     shot.review_note = f"Asignada desde banco ({label})"
     jm._append_log(job, f"[{clip.id}/{shot.id}] Imagen asignada desde banco: {label}.")
     jm._save_job(job)

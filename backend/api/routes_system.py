@@ -434,10 +434,26 @@ def get_app_settings() -> dict[str, Any]:
         "output_dir": str(cfg.output_dir),
         "profiles_dir": str(cfg.profiles_dir),
         "default_models": {
-            "openrouter_model_fast": "google/gemini-2.5-flash-lite",
+            "openrouter_model_fast": "openai/gpt-4.1-mini",
             "openrouter_model_editorial": "deepseek/deepseek-v3.2",
-            "openrouter_model_editorial_strong": "google/gemini-2.5-flash",
+            "openrouter_model_editorial_strong": "openai/gpt-4.1-mini",
             "openrouter_model_image": "google/gemini-2.5-flash-image",
+        },
+        "model_presets": {
+            "budget": {
+                "label": "Económico · Calidad/Precio (Por defecto)",
+                "openrouter_model_fast": "openai/gpt-4.1-mini",
+                "openrouter_model_editorial": "deepseek/deepseek-v3.2",
+                "openrouter_model_editorial_strong": "openai/gpt-4.1-mini",
+                "openrouter_model_image": "google/gemini-2.5-flash-image",
+            },
+            "precision": {
+                "label": "Máxima Precisión",
+                "openrouter_model_fast": "google/gemini-3.6-flash",
+                "openrouter_model_editorial": "deepseek/deepseek-v3.2",
+                "openrouter_model_editorial_strong": "google/gemini-3.8-flash",
+                "openrouter_model_image": "google/gemini-2.5-flash-image",
+            },
         },
     }
 

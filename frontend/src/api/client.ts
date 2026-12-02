@@ -395,6 +395,8 @@ export const api = {
     const base = `/api/media/shot-preview/${encodeURIComponent(jobId)}/${encodeURIComponent(clipId)}/${encodeURIComponent(shotId)}`;
     return rev !== undefined ? `${base}?v=${encodeURIComponent(String(rev))}` : base;
   },
+  localImageUrl: (absPath: string, jobId?: string) =>
+    `/api/media/local-image?path=${encodeURIComponent(absPath)}${jobId ? `&job_id=${encodeURIComponent(jobId)}` : ""}`,
   shotSecondaryPreviewUrl: (jobId: string, clipId: string, shotId: string, rev?: string | number) => {
     const base = `/api/media/shot-secondary-preview/${encodeURIComponent(jobId)}/${encodeURIComponent(clipId)}/${encodeURIComponent(shotId)}`;
     return rev !== undefined ? `${base}?v=${encodeURIComponent(String(rev))}` : base;
@@ -523,9 +525,10 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
-  getReviewPool: (folderPath?: string) => {
+  getReviewPool: (folderPath?: string, profileId?: string) => {
     const q = new URLSearchParams();
     if (folderPath) q.set("folder_path", folderPath);
+    if (profileId && profileId !== "all") q.set("profile_id", profileId);
     const qs = q.toString();
     return jsonReq<{ items: ReviewPoolItem[]; linked_folders: string[] }>(
       `/api/review/pool${qs ? `?${qs}` : ""}`,
@@ -539,6 +542,7 @@ export const api = {
       overwriteGreen?: boolean;
       jobIds?: string[];
       clipIds?: string[];
+      profileId?: string;
     },
   ) => {
     const fd = new FormData();
@@ -554,6 +558,7 @@ export const api = {
     fd.append("relative_paths_json", JSON.stringify(relPaths));
     if (opts?.jobIds) fd.append("job_ids_json", JSON.stringify(opts.jobIds));
     if (opts?.clipIds) fd.append("clip_ids_json", JSON.stringify(opts.clipIds));
+    if (opts?.profileId && opts.profileId !== "all") fd.append("profile_id", opts.profileId);
     return jsonReq<{
       uploaded_count: number;
       assigned_count: number;
@@ -568,6 +573,7 @@ export const api = {
     overwrite_green?: boolean;
     job_ids?: string[];
     clip_ids?: string[];
+    profile_id?: string;
   }) =>
     jsonReq<{
       folder_path: string;
@@ -580,17 +586,23 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
-  removeReviewPoolItem: (absPath: string) =>
+  removeReviewPoolItem: (absPath: string, profileId?: string) =>
     jsonReq<{ pool: ReviewPoolItem[]; linked_folders: string[] }>("/api/review/pool/remove-item", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ abs_path: absPath }),
+      body: JSON.stringify({
+        abs_path: absPath,
+        ...(profileId && profileId !== "all" ? { profile_id: profileId } : {}),
+      }),
     }),
-  removeReviewPoolFolder: (folderTreePrefix: string[]) =>
+  removeReviewPoolFolder: (folderTreePrefix: string[], profileId?: string) =>
     jsonReq<{ pool: ReviewPoolItem[]; linked_folders: string[] }>("/api/review/pool/remove-folder", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ folder_tree_prefix: folderTreePrefix }),
+      body: JSON.stringify({
+        folder_tree_prefix: folderTreePrefix,
+        ...(profileId && profileId !== "all" ? { profile_id: profileId } : {}),
+      }),
     }),
   autoAssignReviewPool: (payload: {
     job_ids?: string[];
@@ -598,6 +610,7 @@ export const api = {
     folder_prefix?: string[];
     overwrite_yellow?: boolean;
     overwrite_green?: boolean;
+    profile_id?: string;
   }) =>
     jsonReq<{ assigned_count: number; jobs: JobState[] }>("/api/review/auto-assign", {
       method: "POST",
@@ -629,6 +642,7 @@ export const api = {
     shot_id: string;
     abs_path: string;
     title?: string;
+    match_score?: number;
   }) =>
     jsonReq<JobState>("/api/review/assign-from-path", {
       method: "POST",

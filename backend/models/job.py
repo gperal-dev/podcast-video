@@ -129,6 +129,18 @@ class ClipMetadata(BaseModel):
     chapters: list[ChapterMark] = Field(default_factory=list)
 
 
+class ShotAlternative(BaseModel):
+    """Alternative candidate photo suggested for non-green storyboard shots."""
+
+    photo_id: str = ""
+    abs_path: str
+    filename: str = ""
+    title: str = ""
+    folder_context: str = ""
+    match_score: int = Field(default=0, ge=0, le=100)
+    reason: str = ""
+
+
 class StoryboardShot(BaseModel):
     """Single visual shot in the edited clip timeline."""
 
@@ -161,6 +173,8 @@ class StoryboardShot(BaseModel):
     ai_requested_visual: str = ""
     ai_decision_badge: str = ""
     ai_cost_usd: float = 0.0
+    match_score: Optional[int] = Field(default=None, ge=0, le=100)
+    suggested_alternatives: list[ShotAlternative] = Field(default_factory=list)
     image_history: list[dict[str, Any]] = Field(default_factory=list)
     image_redo: list[dict[str, Any]] = Field(default_factory=list)
     ai_decision_detail: str = ""

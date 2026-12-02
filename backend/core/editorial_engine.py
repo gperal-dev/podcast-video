@@ -365,7 +365,7 @@ _ORPHAN_OPENING_REF_RE = re.compile(
 )
 
 _GENERIC_NOUN_STOPWORDS: frozenset[str] = frozenset(
-    {"historia", "ciencia", "tecnologia", "motores", "mecanica", "aeronautica", "ingenieria", "combate aereo", "historia de la aviacion"}
+    {"historia", "ciencia", "tecnologia", "economia", "sociedad", "cultura", "documental", "analisis", "ingenieria"}
 )
 
 
@@ -1963,7 +1963,7 @@ def _is_unknown_or_vague(val: Any) -> bool:
     return bool(
         re.match(
             r"^(?:no se (?:sabe|dice|especifica)|ningun[oa]|indeterminad[oa]|"
-            r"una? (?:mujer|chica|hombre|senora|senor|persona|avion|motor)|"
+            r"una? (?:mujer|chica|hombre|senora|senor|persona|objeto|vehiculo|dispositivo)|"
             r"est[ea] (?:mujer|chica|senora|hombre|senor)|esto|eso|algo|sin contexto)$",
             norm,
         )

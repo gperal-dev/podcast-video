@@ -10,7 +10,6 @@ import {
   Image as ImageIcon,
   Layers,
   Mic2,
-  Music,
   Plus,
   Save,
   Sliders,
@@ -26,7 +25,6 @@ import {
 } from "./ProjectAdvancedConfig";
 import {
   type ImageSourceMode,
-  type MusicTrackItem,
   type PodcasterProfile,
   type ProjectType,
   type RenderPolicy,
@@ -52,41 +50,7 @@ const FOCUS_SUGGESTIONS = [
   "Consejos prácticos",
 ];
 
-function buildBlankProfile(template?: PodcasterProfile): PodcasterProfile {
-  if (template) {
-    const cloned = structuredClone(template);
-    cloned.id = "";
-    cloned.name = "";
-    cloned.podcast_name = "";
-    cloned.project_type = "podcast_repurposing";
-    cloned.image_source_mode = "stock_auto";
-    cloned.photos_folder_path = null;
-    cloned.render_policy = "autopilot";
-    cloned.content_aspect_mode = "auto_by_duration";
-    cloned.channel_users = [];
-    cloned.platforms = ["YouTube", "Spotify", "iVoox"];
-    cloned.target_platform = "YouTube / Spotify / iVoox";
-    cloned.niche_description = "";
-    cloned.focus_topics = [];
-    cloned.custom_images = [];
-    cloned.cover_image = null;
-    cloned.folder_group = null;
-    cloned.watch_folder = null;
-    cloned.watch_enabled = false;
-    cloned.editorial_instructions = cloned.editorial_instructions || "";
-    cloned.content_focus_preset = cloned.content_focus_preset || "auto_default";
-    cloned.user_focus_prompt = cloned.user_focus_prompt || "";
-    cloned.focus_strictness = cloned.focus_strictness || "prefer";
-    cloned.intro_curtain = { ...DEFAULT_INTRO_CURTAIN, ...(cloned.intro_curtain || {}) };
-    cloned.outro_curtain = {
-      ...DEFAULT_OUTRO_CURTAIN,
-      ...(cloned.outro_curtain || {}),
-      cached_tts_filename: null,
-      cached_tts_hash: null,
-    };
-    return cloned;
-  }
-
+function buildBlankProfile(_template?: PodcasterProfile): PodcasterProfile {
   return {
     id: "",
     name: "",
@@ -220,16 +184,13 @@ export function ProjectCreateModal({
   const [advMode, setAdvMode] = useState<"standard" | "custom">("standard");
   const [editTab, setEditTab] = useState<EditTab>("type_name");
 
-  const [userInput, setUserInput] = useState("");
   const [customPlatform, setCustomPlatform] = useState("");
   const [customFocus, setCustomFocus] = useState("");
-  const [musicLibrary, setMusicLibrary] = useState<MusicTrackItem[]>([]);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
-      api.listMusicLibrary().then(setMusicLibrary).catch(() => {});
       if (editingProfile) {
         const cloned = structuredClone(editingProfile);
         cloned.channel_users = cloned.channel_users || [];
@@ -249,7 +210,6 @@ export function ProjectCreateModal({
         setAdvMode("standard");
       }
       setErrorMsg(null);
-      setUserInput("");
       setCustomPlatform("");
       setCustomFocus("");
       if (dlgRef.current && !dlgRef.current.open) {
@@ -328,15 +288,6 @@ export function ProjectCreateModal({
       image_source_mode: mode,
       render_policy: mode === "manual" ? "pause_for_review" : prev.render_policy || "autopilot",
     }));
-  };
-
-  const addUser = () => {
-    const clean = userInput.trim();
-    if (!clean) return;
-    if (!draft.channel_users.includes(clean)) {
-      setDraft({ ...draft, channel_users: [...draft.channel_users, clean] });
-    }
-    setUserInput("");
   };
 
   const togglePlatform = (plat: string) => {
@@ -758,127 +709,12 @@ export function ProjectCreateModal({
             Incluir subtítulos
           </label>
         </div>
-
-        <div className="space-y-2 border-t pt-4" style={{ borderColor: "var(--border-subtle)" }}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <span className="text-base font-bold" style={{ color: "var(--ink-primary)" }}>
-                ¿Quieres música de fondo en los vídeos?
-              </span>
-              <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
-                Con auto-ducking suave al hablar. Puedes cambiar o subir otra al crear cada vídeo.
-              </p>
-            </div>
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold" style={{ color: "var(--ink-secondary)" }}>
-              <input
-                type="checkbox"
-                checked={Boolean(draft.audio.bg_music_enabled)}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    audio: {
-                      ...draft.audio,
-                      bg_music_enabled: e.target.checked,
-                      bg_music_track_id: draft.audio.bg_music_track_id || "doc_deep_haze",
-                    },
-                  })
-                }
-                className="h-4 w-4"
-              />
-              Incluir música de fondo
-            </label>
-          </div>
-
-          {Boolean(draft.audio.bg_music_enabled) && musicLibrary.length > 0 && (
-            <div className="studio-card-subtle flex flex-wrap items-center gap-3 p-3 text-xs">
-              <Music className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-              <div className="min-w-[200px] flex-1">
-                <label htmlFor="proj-bgm-track" className="block text-[11px] font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                  Pista libre de derechos por defecto
-                </label>
-                <select
-                  id="proj-bgm-track"
-                  value={draft.audio.bg_music_track_id || "doc_deep_haze"}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      audio: { ...draft.audio, bg_music_track_id: e.target.value },
-                    })
-                  }
-                  className="studio-input mt-1 w-full px-2.5 py-1.5 text-xs"
-                >
-                  {musicLibrary
-                    .filter((t) => t.scope === "bundled")
-                    .map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.title} — {t.mood}
-                      </option>
-                    ))}
-                </select>
-              </div>
-              {(() => {
-                const chosen = musicLibrary.find((t) => t.id === (draft.audio.bg_music_track_id || "doc_deep_haze"));
-                return chosen?.preview_url ? (
-                  <audio controls preload="none" src={chosen.preview_url} className="h-8 max-w-[230px]" />
-                ) : null;
-              })()}
-            </div>
-          )}
-        </div>
       </div>
     </div>
   );
 
   const podcastDetailsSection = (
     <div className="space-y-4">
-      <div>
-        <label htmlFor="proj-users" className="block text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
-          Presentadores
-        </label>
-        <div className="mt-1 flex gap-2">
-          <input
-            id="proj-users"
-            type="text"
-            data-enter-local="true"
-            value={userInput}
-            onChange={(e) => setUserInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                addUser();
-              }
-            }}
-            placeholder="@usuario o nombre"
-            className="studio-input flex-1 px-3 py-1.5 text-sm"
-          />
-          <button type="button" onClick={addUser} className="studio-btn-secondary px-3 py-1.5 text-xs">
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-        </div>
-        {draft.channel_users.length > 0 && (
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            {draft.channel_users.map((u) => (
-              <span
-                key={u}
-                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium"
-                style={{ backgroundColor: "var(--bg-subtle)", color: "var(--ink-primary)" }}
-              >
-                {u}
-                <button
-                  type="button"
-                  aria-label={`Quitar ${u}`}
-                  onClick={() =>
-                    setDraft({ ...draft, channel_users: draft.channel_users.filter((x) => x !== u) })
-                  }
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-      </div>
-
       <div>
         <span className="block text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
           Plataformas

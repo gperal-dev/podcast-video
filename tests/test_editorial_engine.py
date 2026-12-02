@@ -765,7 +765,7 @@ def test_openrouter_reasoning_budget_no_length_retry_and_cancel(tmp_path: Path) 
     res = client.chat_json("editorial_strong", "sys", "usr", max_tokens=2048)
     assert res == {"ok": True}
     # finish_reason=length must fall back immediately instead of retrying the same starving model
-    assert called_models == ["google/gemini-2.5-pro", "google/gemini-2.5-flash"]
+    assert called_models == ["google/gemini-2.5-pro", "openai/gpt-4.1-mini"]
 
     # Cooperative cancellation aborts immediately before/during retries without fallback
     cancelled = [False]
@@ -1434,7 +1434,7 @@ def test_vision_uses_detail_low_and_skips_deepseek(tmp_path: Path) -> None:
     cfg = get_settings().model_copy(
         update={
             "openrouter_api_key": "sk-test-dummy",
-            "openrouter_model_fast": "google/gemini-2.5-flash-lite",
+            "openrouter_model_fast": "openai/gpt-4.1-mini",
             "openrouter_model_editorial": "deepseek/deepseek-v3.2",
             "processing_dir": tmp_path,
         }

@@ -7,15 +7,22 @@ import json
 import os
 import re
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
 from backend.core.image_utils import IMAGE_FILE_EXTENSIONS
 from backend.core.openrouter_client import OpenRouterClient
-from backend.core.photo_intelligence import assign_photos_with_rotation, enrich_catalog_with_vision
+from backend.core.photo_intelligence import (
+    assign_photos_with_rotation,
+    build_two_level_catalog_shortlist,
+    enrich_catalog_with_vision,
+    extract_technical_identifiers,
+)
 from backend.models.job import (
     ClipCandidate,
     JobState,
+    ShotAlternative,
     ShotReviewStatus,
     StoryboardPlan,
     StoryboardShot,
@@ -154,8 +161,8 @@ def _extract_visual_entities(
             seen.add(key)
             found.append(clean)
 
-    for m in _MODEL_CODE_RE.finditer(raw):
-        _add(_norm_entity_code(m.group(0)).upper() if "-" in _norm_entity_code(m.group(0)) else m.group(0))
+    for code in extract_technical_identifiers(raw):
+        _add(code.upper() if "-" in code else code)
 
     for pn in (visual_bible or {}).get("proper_nouns") or []:
         pn_s = str(pn or "").strip()
@@ -182,13 +189,19 @@ def _segment_narrative_visual_beats(
 
     scale = 0.85 if preset == "ultra_fast" else (1.20 if preset == "relaxed" else (1.08 if preset == "balanced" else 1.0))
     if is_short:
-        fast_min, fast_max = max(1.3, 1.55 * scale), max(2.2, 2.6 * scale)
-        med_min, med_max = max(2.5, min(pace_min, 2.8) * scale), max(3.8, 4.3 * scale)
-        slow_target, hard_max = max(4.4, 5.2 * scale), max(5.8, 6.4 * scale)
+        fast_min = max(1.3, min(pace_min * 0.68, 1.85) * scale)
+        fast_max = max(fast_min + 0.8, min(pace_max * 0.65, 3.0) * scale)
+        med_min = max(fast_max + 0.2, pace_min * scale)
+        med_max = max(med_min + 1.0, pace_max * 0.85 * scale)
+        slow_target = max(med_max + 0.4, pace_max * 0.96 * scale)
+        hard_max = max(slow_target + 0.8, (pace_max + 1.2) * scale)
     else:
-        fast_min, fast_max = max(2.0, 2.1 * scale), max(3.0, 3.4 * scale)
-        med_min, med_max = max(3.4, min(pace_min, 3.8) * scale), max(5.2, min(pace_max, 6.2) * scale)
-        slow_target, hard_max = max(6.2, 7.6 * scale), max(8.5, min(9.2, 9.0 * scale))
+        fast_min = max(1.6, pace_min * 0.65 * scale)
+        fast_max = max(fast_min + 1.0, max(3.4, pace_max * 0.65) * scale)
+        med_min = max(fast_min + 0.9, max(3.2, pace_min) * scale)
+        med_max = max(med_min + 1.2, max(5.2, pace_max * 0.90) * scale)
+        slow_target = max(med_max + 0.6, max(6.8, pace_max * 0.98) * scale)
+        hard_max = max(slow_target + 1.0, max(9.0, pace_max * 1.15) * scale)
 
     max_consec_fast = 3 if is_short else 2
     consec_fast = 0
@@ -217,7 +230,7 @@ def _segment_narrative_visual_beats(
             tier, intent, tr_style = "fast", "data_point", "cut"
         elif not force_non_fast and novel_ents and dur <= fast_max + 0.4:
             tier, intent, tr_style = "fast", "entity_reveal", "cut"
-        elif dur >= (4.4 if is_short else 6.0):
+        elif dur >= max(4.4 if is_short else 6.0, slow_target * 0.85):
             tier, intent, tr_style = "slow", "reflection", "crossfade"
         else:
             tier, intent, tr_style = "medium", "explanation", "cut"
@@ -252,8 +265,9 @@ def _segment_narrative_visual_beats(
 
         next_gap = (words[idx + 1].start - w.end) if idx + 1 < len(words) else 1.0
         clean_w = w.word.strip()
-        ends_sentence = clean_w.endswith((".", "?", "!"))
+        ends_sentence = clean_w.endswith((".", "?", "!", "…"))
         ends_clause = ends_sentence or clean_w.endswith((",", ";", ":"))
+        strong_pause = next_gap >= 0.35
 
         next_lookahead = " ".join(x.word for x in words[idx + 1 : idx + 5]) if idx + 1 < len(words) else ""
         next_has_new_ent = allow_fast and (
@@ -265,19 +279,24 @@ def _segment_narrative_visual_beats(
         force_non_fast = False
         if idx == len(words) - 1:
             should_cut = True
-        elif has_fast_signal and dur >= fast_min and (ends_clause or next_gap >= 0.18 or next_has_new_ent):
+        elif has_fast_signal and dur >= fast_min and (ends_sentence or strong_pause):
             should_cut = True
-        elif has_fast_signal and dur >= fast_max:
+        elif has_fast_signal and dur >= fast_max and (ends_clause or next_gap >= 0.22):
             should_cut = True
-        elif dur >= med_min and next_has_new_ent and (ends_clause or next_gap >= 0.16):
+        elif has_fast_signal and dur >= fast_max + 1.2:
             should_cut = True
-        elif not has_fast_signal and dur >= med_max and ends_sentence:
+        elif dur >= med_min and next_has_new_ent and (ends_sentence or strong_pause):
+            should_cut = True
+        elif dur >= med_max and (ends_sentence or strong_pause):
             should_cut = True
             force_non_fast = not allow_fast
-        elif not has_fast_signal and dur >= slow_target and (ends_sentence or ends_clause or next_gap >= 0.22):
+        elif dur >= slow_target and (ends_sentence or ends_clause or next_gap >= 0.25):
             should_cut = True
             force_non_fast = True
-        elif dur >= hard_max:
+        elif dur >= hard_max + 0.4:
+            should_cut = True
+            force_non_fast = not allow_fast
+        elif dur >= hard_max and (ends_sentence or ends_clause or next_gap >= 0.28):
             should_cut = True
             force_non_fast = not allow_fast
 
@@ -469,10 +488,10 @@ def _strip_accents(text: str) -> str:
 def _hyper_specific_visual_rules(language: str = "es") -> str:
     return (
         f"REGLAS ESTRICTAS PARA `visual_suggestion` (idioma '{language}'):\n"
-        "- PROHIBIDO copiar, citar o resumir lo que dice el locutor (NUNCA pongas frases tipo 'Me gustaría hablar sobre...' ni 'El mayor millonario...'). Describe ÚNICAMENTE QUÉ IMAGEN O FOTO CONCRETA hay que poner.\n"
-        "- LEE EL GUION COMPLETO DE PRINCIPIO A FIN para resolver pronombres o referencias indirectas entre escenas (si la escena 1 nombra a 'Elon Musk' y la 2 dice 'el mayor millonario rumbo a Marte', la escena 2 debe nombrar explícitamente a 'Elon Musk junto a SpaceX Starship en Marte').\n"
-        "- HIPERESPECIFICIDAD OBLIGATORIA: conserva siempre nombres propios exactos, modelos exactos de motores/armas/vehículos/aviones (ej. 'Elon Musk con motor SpaceX Raptor 3', 'Caza F/A-18 Hornet de la US Navy', 'Tanque Panzer IV alemán'), bandos y ejércitos exactos sin confundirlos jamás, años y campañas/batallas exactas (ej. 'Infantería del Ejército Rojo soviético en la Batalla de Stalingrado (1942)').\n"
-        "- PROHIBIDO ser genérico ('hombre pensando', 'avión volando', 'soldados luchando'): cada sugerencia debe ser inconfundible y autosuficiente (4 a 11 palabras)."
+        "- PROHIBIDO copiar, citar o resumir literalmente lo que dice el locutor. Describe ÚNICAMENTE QUÉ IMAGEN O ESCENA CONCRETA debe mostrarse en pantalla.\n"
+        "- LEE EL GUION COMPLETO PARA RESOLVER REFERENCIAS: si una escena anterior nombra a una persona, obra, dispositivo o lugar concreto y la actual usa un pronombre o apodo, explicita el sujeto real completo.\n"
+        "- HIPERESPECIFICIDAD OBLIGATORIA: conserva siempre nombres propios exactos, modelos, versiones o códigos técnicos completos (ej. sufijos/revisiones exactas), lugares, épocas y años cuando se mencionen.\n"
+        "- PROHIBIDO ser genérico o vago ('persona pensando', 'objeto moviéndose'): cada sugerencia debe ser clara y autosuficiente (4 a 11 palabras)."
     )
 
 
@@ -1026,44 +1045,18 @@ def build_manual_storyboard(
     )
 
 
-_MODEL_CODE_RE = re.compile(
-    r"\b(j[\s\-]*(?:7|8|9|10|11|15|16|20)|jf[\s\-]*17|f[\s\-]*(?:15|16|22|35|86)|"
-    r"su[\s\-]*(?:27|30|35)|mig[\s\-]*(?:15|21|29|31)|ws[\s\-]*(?:6|10)|vs[\s\-]*(?:6|10)|"
-    r"al[\s\-]*(?:21|31)|pl[\s\-]*(?:8|10|12|15)|rafale|lavi|viggen|gripen|"
-    r"mirage(?:\s*f[\s\-]*1)?|eurofighter|typhoon|aesa|cachemira|prototipo|"
-    r"song\s+wencong|wencong|dormido|pizarra|daltonico|desfile|pakistan[ií]?)\b",
-    re.IGNORECASE,
-)
-
-
-def _norm_entity_code(tok: str) -> str:
-    low = _strip_accents(tok).lower().strip()
-    low = re.sub(r"\bvs[\s\-]*(6|10)\b", r"ws-\1", low)
-    low = re.sub(r"\b(j|jf|f|su|mig|ws|al|pl)[\s\-]*(\d+)\b", r"\1-\2", low)
-    low = re.sub(r"\s+", " ", low)
-    if low == "typhoon":
-        return "eurofighter"
-    if low in ("pizarra", "dormido"):
-        return "dormido"
-    if "pakistan" in low:
-        return "pakistan"
-    if "wencong" in low:
-        return "song wencong"
-    return low
-
-
 def _lexical_match_catalog(
     spoken_text: str,
     catalog: list[dict[str, Any]],
     glossary: Optional[dict[str, str]] = None,
 ) -> tuple[list[str], list[str]]:
-    """Deterministic entity/keyword backup matcher when an LLM batch omits a scene."""
+    """Deterministic entity/folder/technical-code backup matcher across the user's catalog."""
     raw = str(spoken_text or "")
     for k, v in (glossary or {}).items():
         if k and v and k.lower() in raw.lower():
             raw += f" {v}"
     norm_txt = _strip_accents(raw).lower()
-    spoken_codes = {_norm_entity_code(m.group(0)) for m in _MODEL_CODE_RE.finditer(norm_txt)}
+    spoken_codes = set(extract_technical_identifiers(norm_txt))
     spoken_tokens = _content_tokens(norm_txt)
     if not spoken_codes and not spoken_tokens:
         return [], []
@@ -1074,25 +1067,30 @@ def _lexical_match_catalog(
         pid = str(p.get("photo_id") or "")
         if not pid:
             continue
-        blob = _strip_accents(
-            f"{p.get('canonical_subject', '')} {p.get('title', '')} {p.get('folder_context', '')} {p.get('visual_description', '')}"
+        folder_title_blob = _strip_accents(
+            f"{p.get('folder_context', '')} {p.get('title', '')} {p.get('filename', '')} {p.get('canonical_subject', '')}"
         ).lower()
-        cat_codes = {_norm_entity_code(m.group(0)) for m in _MODEL_CODE_RE.finditer(blob)}
+        full_blob = _strip_accents(
+            f"{folder_title_blob} {p.get('visual_description', '')} {p.get('usage_instructions', '')}"
+        ).lower()
+        cat_codes = set(extract_technical_identifiers(folder_title_blob)) | set(p.get("technical_ids") or [])
         code_hits = spoken_codes & cat_codes
         if code_hits:
-            # Prefer exact match on secondary/specific subjects (e.g. f-16, rafale, ws-10, cachemira, dormido)
-            non_main = [c for c in code_hits if c != "j-10"]
-            score = float(len(non_main) * 10 + len(code_hits) * 4)
+            score = float(len(code_hits) * 12)
+            # Bonus if folder or title tokens also match
+            ft_overlap = spoken_tokens & _content_tokens(folder_title_blob)
+            score += float(len(ft_overlap) * 3)
             if p.get("safe_as_general_broll", True) and str(p.get("shot_kind") or "").lower() != "diagram":
                 score += 0.5
             exact_scores.append((score, pid))
             continue
 
-        c_tokens = _content_tokens(blob)
+        c_tokens = _content_tokens(full_blob)
         overlap = spoken_tokens & c_tokens
         if overlap:
-            sc = len(overlap) / max(1.0, len(c_tokens) ** 0.5)
-            if len(overlap) >= 2 or sc >= 0.85 or (c_tokens and c_tokens.issubset(spoken_tokens)):
+            ft_bonus = len(spoken_tokens & _content_tokens(folder_title_blob)) * 0.4
+            sc = (len(overlap) / max(1.0, len(c_tokens) ** 0.5)) + ft_bonus
+            if len(overlap) >= 2 or sc >= 0.95 or (c_tokens and c_tokens.issubset(spoken_tokens)):
                 exact_scores.append((sc + len(overlap), pid))
             elif sc >= 0.45:
                 thematic_scores.append((sc, pid))
@@ -1151,16 +1149,18 @@ def _build_ai_decision_fields(
     rationale: str = "",
     critic_flag: str = "",
     use_contextual_stock: bool = False,
+    match_score: Optional[int] = None,
 ) -> tuple[ShotReviewStatus, str, str, str, str]:
     """Build (review_status, ai_requested_visual, ai_decision_badge, ai_decision_detail, review_note)."""
     req = (requested_visual or "").strip()[:160]
     rat = (rationale or "").strip()[:240]
+    pct_suffix = f" ({int(match_score)}%)" if match_score is not None and match_score > 0 else ""
 
     if chosen_photo is None:
         if use_contextual_stock:
-            badge = "Apoyo de stock contextual"
-            detail = rat or "No había ninguna foto en tu carpeta que encajara sin distorsionar el contexto; se usará stock contextual."
-            note = f"{req} → Stock contextual · {badge}" if req else badge
+            badge = "Ambiente neutro (modo Mixto)"
+            detail = rat or "Sin foto específica en tu carpeta; se asignará un plano ambiental neutro atemporal acorde a la escena."
+            note = f"{req} → Stock ambiental · {badge}" if req else badge
             return "yellow", req, badge, detail, note[:240]
         badge = "Sin imagen asignada"
         detail = rat or "No se encontró ninguna foto adecuada en tu carpeta para esta escena."
@@ -1172,21 +1172,21 @@ def _build_ai_decision_fields(
 
     if critic_flag == "flag_filler" or tier == "general":
         status: ShotReviewStatus = "yellow"
-        badge = "Foto de relleno al no encontrar nada parecido"
-        default_detail = f"Sin foto específica para esta escena; se asignó «{res_title}» como plano de apoyo."
+        badge = f"Foto de apoyo general{pct_suffix}"
+        default_detail = f"Sin foto específica para esta escena; se asignó «{res_title}» como apoyo."
     elif is_repeat:
         status = "yellow"
         from_txt = f" (escena #{repeated_from_scene})" if repeated_from_scene else ""
-        badge = f"Foto repetida anteriormente en el vídeo{from_txt}"
-        default_detail = f"Todas las fotos exactas del tema ya se habían usado; se reutilizó «{res_title}»{from_txt}."
-    elif critic_flag == "flag_low" or tier == "thematic" or conf in ("low", "medium"):
+        badge = f"Foto repetida{from_txt}{pct_suffix}"
+        default_detail = f"Todas las fotos específicas ya se habían usado; se reutilizó «{res_title}»{from_txt}."
+    elif critic_flag == "flag_low" or tier == "thematic" or conf in ("low", "medium") or (match_score is not None and match_score < 88):
         status = "yellow"
-        badge = "Foto de baja fiabilidad"
-        default_detail = f"Aproximación temática con «{res_title}»; conviene verificar si prefieres otra foto."
+        badge = f"Parecido temático{pct_suffix}"
+        default_detail = f"Coincidencia aproximada{pct_suffix} con «{res_title}»; conviene verificar."
     else:
         status = "green"
-        badge = "Máxima fiabilidad"
-        default_detail = f"Coincidencia directa verificada entre el guion y «{res_title}»."
+        badge = f"Coincidencia alta{pct_suffix}"
+        default_detail = f"Coincidencia directa verificada{pct_suffix} entre el guion y «{res_title}»."
 
     detail = rat or default_detail
     note = f"{req} → {res_title} · {badge}" if req else f"{res_title} · {badge}"
@@ -1242,14 +1242,14 @@ def _audit_my_folder_assignments(
 
     sys_p = (
         "Eres Editor Jefe de Documental auditando el montaje final de fotos de un vídeo.\n"
-        "Tu misión es detectar ÚNICAMENTE los fallos reales y devolver correcciones precisas:\n"
-        "1. ERRORES DE CONTEXTO: fotos cómicas/anécdotas (`ingeniero dormido`, `daltónico`, caricaturas, memes) puestas en escenas serias donde NO se narra esa anécdota; aviones/modelos rivales (`F-16`, `JF-17`, `Su-27`, `Rafale`, `Lavi`, `MiG`, etc.) puestos cuando se habla de otro modelo; fotos de otra época/tema.\n"
+        "Tu misión es detectar ÚNICAMENTE los fallos reales y devolver correcciones precisas con sentido común:\n"
+        "1. ERRORES CLAROS DE CONTEXTO: fotos clasificadas como `humor_anecdote` (memes, caricaturas o escenas cómicas literales) puestas en escenas serias donde NO se cuenta esa anécdota; modelos/versiones/bandos/personas claramente equivocados (por ejemplo, mostrar el modelo o versión A cuando se habla explícitamente del modelo o versión B); o fotos de otra época totalmente incompatible.\n"
         "2. REPETICIONES EVITABLES: escenas marcadas `[REPETIDA]` donde existe en `FOTOS SIN USAR` una foto válida y coherente con lo que se dice.\n"
         "3. Para cada escena problemática elige una acción:\n"
         "   - `swap`: cambiar por un `new_photo_id` de `FOTOS SIN USAR` que encaje mejor.\n"
-        "   - `flag_low`: si no hay mejor foto sin usar, marcarla como `Foto de baja fiabilidad` (revisión humana).\n"
-        "   - `flag_filler`: si la foto asignada no guarda relación directa y actúa como mero relleno.\n"
-        "NO incluyas escenas que ya sean correctas y de máxima fiabilidad.\n"
+        "   - `flag_low`: si no hay mejor foto sin usar pero tiene cierta relación temática, marcarla para revisión humana.\n"
+        "   - `flag_filler`: si la foto asignada contradice lo hablado o actúa como mero relleno incoherente.\n"
+        "NO incluyas escenas que ya sean coherentes y válidas.\n"
         'Responde JSON estricto: {"corrections": [{"idx": 0, "action": "swap|flag_low|flag_filler", "new_photo_id": "...|null", "reason": "explicación breve en español"}]}.'
     )
     usr_p = (
@@ -1305,49 +1305,59 @@ def _audit_my_folder_assignments(
 
 
 _ANECDOTE_GUARDS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
-    (("daltonico", "daltónico"), ("dalton", "daltón", "color")),
-    (("dormido", "pizarra"), ("dormid", "duerm", "pizarra", "cansad", "desmay", "tiza", "siesta")),
-    (("caricatura", "meme", "chiste", "broma", "comico", "cómico"), ("chiste", "broma", "caricatura", "meme", "gracia", "reir", "risa")),
+    (("caricatura", "meme", "chiste", "broma", "comico", "cómico", "parodia", "humor"), ("chiste", "broma", "caricatura", "meme", "gracia", "reir", "risa", "parodia", "anecdota")),
 )
 
 _NEUTRAL_AMBIENT_POOLS: dict[str, tuple[str, ...]] = {
-    "sky": (
-        "dramatic clouds sky timelapse",
-        "dark stormy sky clouds",
-        "golden sunset clouds aerial",
-        "misty mountain horizon dusk",
-        "foggy twilight landscape slow",
-        "dramatic twilight clouds moving",
-        "cinematic horizon mist sunrise",
-        "night stars sky clouds slow",
+    "nature_sky": (
+        "dramatic dark clouds sky timelapse empty",
+        "misty mountain ridge fog dusk empty",
+        "golden twilight clouds horizon empty sky",
+        "stormy overcast clouds sky moving slow",
+        "foggy valley morning mist landscape empty",
+        "night stars dark sky clouds slow",
     ),
-    "tech": (
-        "dark abstract light bokeh",
-        "minimalist studio shadows slow",
-        "soft blue atmospheric mist",
-        "city lights bokeh night",
-        "dark glass reflection abstract",
-        "clean dark gradient mist",
+    "maritime": (
+        "dark misty ocean horizon clouds empty",
+        "foggy sea waves twilight atmospheric empty",
+        "calm dark water reflections mist sunset",
+        "stormy ocean mist dramatic sky wide",
+    ),
+    "historic_stone": (
+        "empty misty ancient stone arch shadows",
+        "foggy historic alleyway twilight empty rain",
+        "dust light shafts dark empty stone hall",
+        "aged stone wall shadows warm candlelight blur",
+    ),
+    "modern_dark": (
+        "dark minimal abstract light bokeh blur",
+        "soft blue dark studio mist gradient",
+        "rain drops dark glass night blur bokeh",
+        "minimalist dark shadows light beam abstract",
+        "subtle dark atmospheric fog light rays",
     ),
     "general": (
-        "dramatic clouds sky timelapse",
-        "misty landscape horizon dusk",
-        "dark atmospheric light mist",
-        "cinematic sunset clouds moving",
-        "foggy valley morning mist",
-        "dark ambient light bokeh",
+        "dramatic clouds sky timelapse empty",
+        "misty landscape horizon dusk empty",
+        "dark atmospheric light mist blur",
+        "cinematic sunset clouds horizon empty",
+        "foggy forest morning mist empty landscape",
+        "dark minimal ambient light bokeh blur",
     ),
 }
 
 
 def _is_out_of_context_anecdote_photo(photo: Optional[dict[str, Any]], spoken_text: str) -> bool:
-    """Reject comic/anecdote user photos whenever the spoken text does not literally tell that anecdote."""
+    """Reject humor/anecdote user photos whenever the spoken text does not literally tell that anecdote."""
     if not photo:
         return False
     p_blob = _strip_accents(
         f"{photo.get('filename', '')} {photo.get('title', '')} {photo.get('canonical_subject', '')} {photo.get('visual_description', '')}"
     ).lower()
     s_blob = _strip_accents(spoken_text or "").lower()
+    if str(photo.get("shot_kind") or "").lower() == "humor_anecdote":
+        if not any(w in s_blob for w in ("chiste", "broma", "meme", "anecdota", "caricatura", "risa", "humor", "curioso")):
+            return True
     for photo_keys, spoken_keys in _ANECDOTE_GUARDS:
         if any(pk in p_blob for pk in photo_keys):
             if not any(sk in s_blob for sk in spoken_keys):
@@ -1355,44 +1365,321 @@ def _is_out_of_context_anecdote_photo(photo: Optional[dict[str, Any]], spoken_te
     return False
 
 
-def _build_neutral_ambient_query(visual_bible: Optional[dict[str, Any]], idx: int) -> str:
-    """Return a rotating strictly neutral, era-safe atmospheric video query for Mixed mode."""
+def _build_neutral_ambient_query(
+    visual_bible: Optional[dict[str, Any]],
+    idx: int,
+    spoken_text: str = "",
+    preferred_mood: str = "",
+) -> str:
+    """Return a strictly neutral, people-free, object-free atmospheric video query matching epoch and tone."""
+    pm = (preferred_mood or "").strip().lower()
+    if pm in _NEUTRAL_AMBIENT_POOLS:
+        pool = _NEUTRAL_AMBIENT_POOLS[pm]
+        return pool[idx % len(pool)]
     bible = visual_bible or {}
     blob = _strip_accents(
-        f"{bible.get('episode_topic', '')} {bible.get('era_or_setting', '')} {bible.get('visual_style', '')}"
+        f"{bible.get('episode_topic', '')} {bible.get('era_or_setting', '')} {bible.get('visual_style', '')} {spoken_text}"
     ).lower()
-    if any(k in blob for k in ("aviac", "caza", "guerra", "vuelo", "aereo", "historia", "militar", "barco")):
-        pool = _NEUTRAL_AMBIENT_POOLS["sky"]
-    elif any(k in blob for k in ("tecnolog", "ia", "software", "finanz", "datos", "empresa")):
-        pool = _NEUTRAL_AMBIENT_POOLS["tech"]
+    if any(k in blob for k in ("mar", "oceano", "naval", "barco", "flota", "isla", "costa")):
+        pool = _NEUTRAL_AMBIENT_POOLS["maritime"]
+    elif any(k in blob for k in ("antigu", "medieval", "siglo xix", "siglo xviii", "imperio", "roma", "grecia", "arqueolog", "castillo")):
+        pool = _NEUTRAL_AMBIENT_POOLS["historic_stone"]
+    elif any(k in blob for k in ("tecnolog", "software", "digital", "datos", "finanz", "empresa", "startup", "codigo", "ciber")):
+        pool = _NEUTRAL_AMBIENT_POOLS["modern_dark"]
+    elif any(k in blob for k in ("cielo", "nube", "altura", "vuelo", "montana", "guerra", "histori", "militar", "espacio", "tormenta")):
+        pool = _NEUTRAL_AMBIENT_POOLS["nature_sky"]
     else:
         pool = _NEUTRAL_AMBIENT_POOLS["general"]
     return pool[idx % len(pool)]
 
 
+def _format_vision_card_line(p: dict[str, Any], id_field: str = "id") -> str:
+    """Render a catalog item's rich Vision Card without exposing level-0 root repository prefixes."""
+    pid = str(p.get("photo_id") or p.get("id") or "")
+    parts = [f"- {id_field}='{pid}'"]
+    subp = str(p.get("relative_subpath") or "").strip()
+    if not subp and p.get("folder_context"):
+        fc_parts = [x.strip() for x in re.split(r"[/\\]+", str(p["folder_context"])) if x.strip()]
+        subp = " / ".join(fc_parts[1:]) if len(fc_parts) >= 2 else str(p["folder_context"])
+    if subp:
+        parts.append(f"subcarpeta='{subp}'")
+    parts.append(f"archivo='{p.get('filename', '')}'")
+    if p.get("technical_ids"):
+        parts.append(f"codigos=[{','.join(p['technical_ids'][:6])}]")
+    ident = str(p.get("identity") or p.get("canonical_subject") or p.get("title") or "").strip()
+    if ident:
+        parts.append(f"identidad='{ident}'")
+    story = str(p.get("visual_story") or p.get("visual_description") or "").strip()
+    if story:
+        parts.append(f"que_muestra='{story}'")
+    if p.get("when_to_use"):
+        parts.append(f"cuando_usarla='{p['when_to_use']}'")
+    if p.get("visible_tags"):
+        parts.append(f"tags=[{','.join(str(t) for t in p['visible_tags'][:6])}]")
+    if p.get("shot_kind"):
+        parts.append(f"tipo='{p['shot_kind']}'")
+    parts.append(f"uso_general={'si' if p.get('safe_as_general_broll', True) else 'no'}")
+    if p.get("usage_instructions"):
+        parts.append(f"nota='{p['usage_instructions']}'")
+    return " | ".join(parts)
+
+
+def _plan_visual_briefs_from_script(
+    *,
+    llm: OpenRouterClient,
+    profile: PodcasterProfile,
+    title_ctx: str,
+    bible: dict[str, Any],
+    chunks: list[dict[str, Any]],
+    episode_glossary: Optional[dict[str, str]] = None,
+    mixed_mode: bool = False,
+    folder_map_text: str = "",
+) -> dict[int, dict[str, Any]]:
+    """Phase 2 Specialist (Guionista Visual): reads full script ONLY (zero photo IDs) and defines precise scene briefs."""
+    briefs: dict[int, dict[str, Any]] = {}
+    if not chunks:
+        return briefs
+
+    nouns_str = ", ".join(str(x) for x in (bible.get("proper_nouns") or [])[:20] if x)
+    glossary_hint = ", ".join(f"{k}={v}" for k, v in list((episode_glossary or {}).items())[:15])
+    mixed_note = (
+        "\n- Como está activo el modo Mixto, `contextual_broll_query` debe ser SIEMPRE una escena ambiental neutra (3-5 palabras inglés, sin personas/vehículos/pantallas) acorde a `neutral_mood`."
+        if mixed_mode
+        else ""
+    )
+    sys_p = (
+        "Eres Guionista Visual documental (Fase de Dirección sobre guion puro). NO ves fotos concretas ni IDs de archivo todavía.\n"
+        "Tu única misión es leer los tramos hablados en orden y decidir con máxima precisión qué DEBE verse en cada instante:\n"
+        "REGLAS:\n"
+        "1. Devuelve un objeto para CADA `index` de `TRAMOS HABLADOS DEL LOTE`.\n"
+        "2. Resuelve pronombres o referencias indirectas usando el contexto anterior/siguiente y el hilo narrativo.\n"
+        "3. `scene_nature`:\n"
+        "   - `concrete_subject`: el tramo menciona una persona, modelo/versión específica, mapa, documento, conflicto, sistema o lugar concreto.\n"
+        "   - `general_topic`: habla del tema/protagonista principal en general sin detallar una sub-variante o dato raro.\n"
+        "   - `abstract_narration`: reflexión general, crecimiento macroeconómico, cifras de presupuesto, dependencia de proveedores, transición narrativa o advertencia conceptual sin un objeto físico específico en pantalla.\n"
+        "4. `resolved_entities`: lista de 0 a 4 nombres/códigos técnicos exactos reales a los que se refiere el tramo.\n"
+        "5. `requested_visual`: 5-13 palabras en idioma del proyecto describiendo una escena documental REAL Y FILMABLE. "
+        "PROHIBIDO pedir clichés infográficos o de stock imposibles: NO pidas 'gráfico animado', 'gráfico de línea', 'reloj de pared', 'calendario pasando páginas', 'logotipos corporativos', 'presentador mirando a cámara', 'cinta transportadora vacía' ni 'caja negra con sellos'. "
+        "Si el tramo habla de cifras abstractas, economía o reflexiones sin sujeto físico claro del archivo, marca `scene_nature: \"abstract_narration\"` y describe una atmósfera documental sobria acorde a la época (NO inventes gráficos ni objetos ajenos); si habla de un sujeto/sistema/mapa que sí encaja con los temas del archivo, pide ver ese sujeto real."
+        + mixed_note
+        + "\n6. `neutral_mood`: uno de `nature_sky` | `historic_stone` | `maritime` | `modern_dark` | `general`.\n"
+        "7. `stock_query` y `contextual_broll_query`: 3-5 palabras en INGLÉS.\n"
+        + _hyper_specific_visual_rules(profile.language)
+        + '\nResponde JSON estricto: {"shots": [{"index": 0, "scene_nature": "concrete_subject|general_topic|abstract_narration", "resolved_entities": ["..."], "requested_visual": "...", "neutral_mood": "nature_sky|historic_stone|maritime|modern_dark|general", "stock_query": "...", "contextual_broll_query": "..."}]}.'
+    )
+
+    batch_sz = len(chunks) if len(chunks) <= 22 else 18
+    ranges = [(b_start, min(len(chunks), b_start + batch_sz)) for b_start in range(0, len(chunks), batch_sz)]
+    fmap_block = (
+        f"MAPA GENERAL DE TEMAS EN LA CARPETA DEL USUARIO (solo referencia orientativa, sin IDs):\n{folder_map_text}\n\n"
+        if folder_map_text.strip()
+        else ""
+    )
+
+    def _run_brief_batch(b_range: tuple[int, int]) -> dict[int, dict[str, Any]]:
+        b_start, b_end = b_range
+        pre_ctx = "\n".join(f"[prev {i}] {chunks[i]['text'][:150]}" for i in range(max(0, b_start - 3), b_start))
+        post_ctx = "\n".join(f"[next {i}] {chunks[i]['text'][:150]}" for i in range(b_end, min(len(chunks), b_end + 3)))
+        usr_p = (
+            f"Título del vídeo: {title_ctx}\n"
+            f"Tema: {bible.get('episode_topic', profile.name)} | Época/entorno: {bible.get('era_or_setting', '')}\n"
+            + (f"Hilo narrativo: {bible.get('narrative_spine', '')}\n" if bible.get("narrative_spine") else "")
+            + (f"Entidades clave: {nouns_str}\n" if nouns_str else "")
+            + (f"Glosario: {glossary_hint}\n" if glossary_hint else "")
+            + fmap_block
+            + ("\nCONTEXTO PREVIO:\n" + pre_ctx + "\n" if pre_ctx else "")
+            + f"\nTRAMOS HABLADOS DEL LOTE ({b_start}..{b_end - 1}):\n"
+            + "\n".join(
+                f"[{i}] [{chunks[i]['start']:.2f}s-{chunks[i]['end']:.2f}s] {chunks[i]['text'][:240]}"
+                for i in range(b_start, b_end)
+            )
+            + ("\n\nCONTEXTO SIGUIENTE:\n" + post_ctx if post_ctx else "")
+        )
+        local_out: dict[int, dict[str, Any]] = {}
+        try:
+            resp = _call_chat_json(
+                llm,
+                "editorial",
+                sys_p,
+                usr_p,
+                temperature=0.15,
+                max_tokens=5000,
+                stage="visual_briefs_script",
+                reasoning_budget=None,
+            )
+            raw_s = resp.get("shots") or resp.get("briefs") or resp.get("items") or []
+            if isinstance(raw_s, list):
+                for pos, row in enumerate(raw_s):
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        r_idx = int(row.get("index", b_start + pos))
+                    except Exception:
+                        r_idx = b_start + pos
+                    if 0 <= r_idx < len(chunks):
+                        local_out[r_idx] = row
+        except Exception:
+            pass
+        return local_out
+
+    if len(ranges) <= 1:
+        briefs.update(_run_brief_batch(ranges[0]))
+    else:
+        with ThreadPoolExecutor(max_workers=min(3, len(ranges))) as pool:
+            for part in pool.map(_run_brief_batch, ranges):
+                briefs.update(part)
+    return briefs
+
+
+def _classify_shots_against_catalog(
+    *,
+    llm: OpenRouterClient,
+    profile: PodcasterProfile,
+    title_ctx: str,
+    bible: dict[str, Any],
+    chunks: list[dict[str, Any]],
+    briefs_by_idx: dict[int, dict[str, Any]],
+    catalog: list[dict[str, Any]],
+    episode_glossary: Optional[dict[str, str]] = None,
+    mixed_mode: bool = False,
+) -> dict[int, dict[str, Any]]:
+    """Phase 3 Specialist (Clasificador Texto-Puro): matches scene briefs against 2-level catalog shortlists with 0-100% Top-3 ranking."""
+    match_by_idx: dict[int, dict[str, Any]] = {}
+    if not chunks or not catalog:
+        return match_by_idx
+
+    nouns_str = ", ".join(str(x) for x in (bible.get("proper_nouns") or [])[:20] if x)
+    sys_p = _build_my_folder_prompt(profile, mixed_mode=mixed_mode)
+
+    batch_sz = len(chunks) if len(chunks) <= 14 else 12
+    ranges = [(b_start, min(len(chunks), b_start + batch_sz)) for b_start in range(0, len(chunks), batch_sz)]
+
+    def _run_classify_batch(b_range: tuple[int, int]) -> dict[int, dict[str, Any]]:
+        b_start, b_end = b_range
+        batch_briefs: list[dict[str, Any]] = []
+        for i in range(b_start, b_end):
+            br = briefs_by_idx.get(i) or {}
+            req_v = str(br.get("requested_visual") or br.get("visual_suggestion") or "").strip()
+            ents = br.get("resolved_entities") or chunks[i].get("key_entities") or []
+            batch_briefs.append(
+                {
+                    "text": chunks[i].get("text") or "",
+                    "spoken_text": chunks[i].get("text") or "",
+                    "visual_suggestion": req_v,
+                    "requested_visual": req_v,
+                    "key_entities": ents if isinstance(ents, list) else [],
+                    "scene_nature": br.get("scene_nature") or "general_topic",
+                }
+            )
+
+        folder_map_text, shortlist = build_two_level_catalog_shortlist(
+            catalog=catalog,
+            batch_briefs=batch_briefs,
+            episode_glossary=episode_glossary,
+            max_items=160,
+        )
+        manifest_block = (
+            f"MAPA GENERAL DE SUBCARPETAS ({len(catalog)} recursos totales):\n{folder_map_text}\n\n"
+            f"FICHAS VISUALES CANDIDATAS PARA ESTE LOTE ({len(shortlist)} seleccionadas):\n"
+            + "\n".join(_format_vision_card_line(p, id_field="id") for p in shortlist)
+        )
+
+        scene_lines: list[str] = []
+        for i in range(b_start, b_end):
+            br = briefs_by_idx.get(i) or {}
+            req_v = str(br.get("requested_visual") or br.get("visual_suggestion") or "").strip()
+            nat = str(br.get("scene_nature") or "").strip()
+            ents_s = ", ".join(str(x) for x in (br.get("resolved_entities") or chunks[i].get("key_entities") or [])[:5])
+            brief_parts = []
+            if req_v:
+                brief_parts.append(f"pide='{req_v[:130]}'")
+            if nat:
+                brief_parts.append(f"naturaleza={nat}")
+            if ents_s:
+                brief_parts.append(f"entidades=[{ents_s}]")
+            brief_str = (" | " + " | ".join(brief_parts)) if brief_parts else ""
+            scene_lines.append(
+                f"[{i}] [{chunks[i]['start']:.2f}s-{chunks[i]['end']:.2f}s] {chunks[i]['text'][:200]}{brief_str}"
+            )
+
+        usr_p = (
+            f"Título del vídeo: {title_ctx}\n"
+            f"Tema: {bible.get('episode_topic', profile.name)} | Época/entorno: {bible.get('era_or_setting', '')}\n"
+            + (f"Entidades clave: {nouns_str}\n" if nouns_str else "")
+            + f"{manifest_block}\n\n"
+            + f"TRAMOS HABLADOS DEL LOTE ({b_start}..{b_end - 1}):\n"
+            + "\n".join(scene_lines)
+        )
+        local_out: dict[int, dict[str, Any]] = {}
+        try:
+            resp = _call_chat_json(
+                llm,
+                "editorial",
+                sys_p,
+                usr_p,
+                temperature=0.1,
+                max_tokens=5500,
+                stage="my_folder_classifier",
+                reasoning_budget=None,
+            )
+            raw_m = resp.get("shots") or resp.get("items") or []
+            if isinstance(raw_m, list):
+                for m_pos, m_item in enumerate(raw_m):
+                    if not isinstance(m_item, dict):
+                        continue
+                    try:
+                        m_idx = int(m_item.get("index", b_start + m_pos))
+                    except Exception:
+                        m_idx = b_start + m_pos
+                    if 0 <= m_idx < len(chunks):
+                        br = briefs_by_idx.get(m_idx) or {}
+                        merged = {**br, **m_item}
+                        if not merged.get("requested_visual") and br.get("requested_visual"):
+                            merged["requested_visual"] = br["requested_visual"]
+                        if not merged.get("stock_query") and br.get("stock_query"):
+                            merged["stock_query"] = br["stock_query"]
+                        if not merged.get("contextual_broll_query") and br.get("contextual_broll_query"):
+                            merged["contextual_broll_query"] = br["contextual_broll_query"]
+                        local_out[m_idx] = merged
+        except Exception:
+            pass
+        return local_out
+
+    if len(ranges) <= 1:
+        match_by_idx.update(_run_classify_batch(ranges[0]))
+    else:
+        with ThreadPoolExecutor(max_workers=min(3, len(ranges))) as pool:
+            for part in pool.map(_run_classify_batch, ranges):
+                match_by_idx.update(part)
+    return match_by_idx
+
+
 def _build_my_folder_prompt(profile: PodcasterProfile, mixed_mode: bool = False) -> str:
     mixed_clause = (
-        "\n9. MODO MIXTO ACTIVO: Para cualquier tramo sin foto exacta en tu carpeta, `contextual_broll_query` debe ser "
-        "OBLIGATORIAMENTE una búsqueda AMBIENTAL NEUTRA de 2-4 palabras en inglés acorde con la época y tono del vídeo "
-        "(ej. 'dramatic dark clouds sky', 'misty mountain horizon dusk', 'vintage stone architecture fog', 'rainy night city lights'), "
-        "NUNCA personas concretas ni modelos/vehículos específicos que puedan salir mal.\n"
+        "\n8. MODO MIXTO ACTIVO (REGLA CRÍTICA DE HONESTIDAD): Para `naturaleza=abstract_narration` o cuando NINGUNA ficha muestre lo que se pide o habla en el tramo (ej. tu `rationale` dice 'no hay fotos de...', 'ninguna ficha muestra...', 'requiere creación externa'), "
+        "PROHIBIDO inflar puntuaciones: devuelve `candidates: []` (o como máximo 1-2 sugerencias suaves puntuadas `35-49`), `exact_photo_ids: []`, `thematic_photo_ids: []`, `matched_photo_id: null`, `confidence: 'none'`, "
+        "y pon en `contextual_broll_query` una búsqueda AMBIENTAL NEUTRA de 3-5 palabras en inglés acorde a la época (sin personas, vehículos ni pantallas).\n"
         if mixed_mode
         else ""
     )
     return (
-        "Eres Director Visual documental de élite. Emparejas CADA tramo hablado de un vídeo con las fotos de la carpeta del usuario con criterio cinematográfico profesional.\n"
+        "Eres Selector Visual especializado en CLASIFICAR y PUNTUAR Fichas Visuales (solo texto, sin ver píxeles).\n"
+        "Recibes el MAPA DE SUBCARPETAS, las FICHAS VISUALES CANDIDATAS (ya interpretadas por Archivero Visual con subcarpeta, identidad, qué muestra y cuándo usarla) y los TRAMOS HABLADOS con su `pide`.\n"
         "REGLAS ESTRICTAS:\n"
-        "1. DEVUELVE EXACTAMENTE UN OBJETO PARA CADA `index` DE `TRAMOS HABLADOS` DE ESTE LOTE (no omitas ninguno).\n"
-        "2. `requested_visual`: describe en 5-12 palabras en español la imagen IDEAL que debería verse en ese instante exacto según lo que se dice.\n"
-        "3. `exact_photo_ids`: de 1 a 3 `photo_id` que muestren EXACTAMENTE el sujeto, variante, prototipo, motor (`WS-6`, `WS-10`, `AL-21`, `AL-31`), radar (`AESA`), mapa (`Cachemira`, `China`), persona (`Song Wencong`) o evento citado en el tramo (el sistema rota automáticamente todas las variantes de esa carpeta/sujeto). Si NINGUNA foto de la carpeta muestra exactamente eso, deja `exact_photo_ids: []`.\n"
-        "4. ANÉCDOTAS, CARICATURAS Y DIAGRAMAS: fotos anecdóticas o humorísticas (`ingeniero dormido`, `daltónico`, dibujos/caricaturas) SOLO pueden usarse en el tramo exacto que cuenta esa anécdota literal. Jamás en escenas serias de logística, citas técnicas o combates. No pongas diagramas (`tipo='diagram'`) ni mapas en escenas generales de vuelo si existen fotos reales.\n"
-        "5. MODELOS RIVALES Y ÉPOCA: NUNCA pongas un avión o modelo rival (`F-16`, `JF-17`, `Su-27`, `Rafale`, `Lavi`, `J-7`, `J-8`, `J-9`, `J-11`, `J-20`, `MiG`, `Viggen`, `Gripen`, `Eurofighter`) en escenas que hablan de otro avión distinto o de conceptos generales. Si el tramo habla de algo histórico que NO existe en la carpeta (ej. cazas de otra guerra/país), deja `exact_photo_ids: []` y pon `confidence: 'low'` o `'none'`.\n"
-        "6. `thematic_photo_ids`: máximo 2 `photo_id` del mismo subtema/época SOLO como alternativa si no hay foto exacta (o para evitar repetir siempre la misma foto).\n"
-        "7. `matched_photo_id`: mejor `photo_id` (o null), `confidence`: 'high'|'medium'|'low'|'none', `rationale`: 1 frase corta en español justificando la elección o advirtiendo si es aproximada.\n"
-        "8. `stock_query` y `contextual_broll_query`: 2-4 palabras en INGLÉS.\n"
+        "1. DEVUELVE EXACTAMENTE UN OBJETO PARA CADA `index` DE `TRAMOS HABLADOS` DE ESTE LOTE.\n"
+        "2. RESPETA SUBCARPETAS Y VERSIONES: Nunca mezcles una subcarpeta/modelo/versión con otra distinta ni metas diagramas (`tipo='diagram'`/`map`) o humor (`humor_anecdote`) fuera de contexto.\n"
+        "3. CALIBRACIÓN HONESTA DE `similarity_pct` (0-100, hasta 4 opciones ordenadas de mayor a menor con `reason` breve en español):\n"
+        "   - 88-100: RESERVADO EXCLUSIVAMENTE cuando la foto muestra directamente el sujeto/versión/componente/mapa/escena exacta que se nombra o pide. Si tu propia explicación dice que 'no hay' o que falta un elemento clave, NUNCA des >=88.\n"
+        "   - 65-87: coincidencia temática o alternativa razonable (mismo universo/tema pero falta detalle exacto).\n"
+        "   - 50-64: relación parcial aceptable (útil como alternativa).\n"
+        "   - <50 o `candidates: []`: no encaja.\n"
+        "4. SENTIDO COMÚN: Si el tramo describe una cualidad real de un sujeto concreto que SÍ existe en las fichas (y no es un chiste ni otro modelo), las fotos reales de ese sujeto son válidas.\n"
+        "5. `requested_visual`: conserva o refina la descripción ideal (5-13 palabras en español).\n"
+        "6. Incluye también `exact_photo_ids` (>=88%), `thematic_photo_ids` (50-87%), `matched_photo_id` (mejor o null), `confidence` ('high'|'medium'|'low'|'none') y `rationale` (1 frase en español coherente con la puntuación).\n"
+        "7. `stock_query` y `contextual_broll_query`: 3-5 palabras en INGLÉS.\n"
         + mixed_clause
         + _hyper_specific_visual_rules(profile.language)
-        + '\nResponde JSON estricto: {"shots": [{"index": 0, "requested_visual": "...", "exact_photo_ids": [], "thematic_photo_ids": [], "matched_photo_id": "...|null", "confidence": "high|medium|low|none", "rationale": "...", "stock_query": "...", "contextual_broll_query": "...", "visual_suggestion": "..."}]}.'
+        + '\nResponde JSON estricto: {"shots": [{"index": 0, "requested_visual": "...", "candidates": [{"photo_id": "...", "similarity_pct": 90, "reason": "..."}], "exact_photo_ids": [], "thematic_photo_ids": [], "matched_photo_id": "...|null", "confidence": "high|medium|low|none", "rationale": "...", "stock_query": "...", "contextual_broll_query": "..."}]}.'
     )
 
 
@@ -1484,7 +1771,7 @@ def build_my_folder_storyboard(
     fallback_query = str(bible.get("fallback_query") or "cinematic atmospheric scene")
     title_ctx = (clip.metadata.titles[0] if clip.metadata.titles else clip.original_title) or clip.summary or ""
 
-    # Visually index uncached user photos with full video context (3x3 contact sheets)
+    # Visually index uncached user photos with full video context (3x3 contact sheets), isolated per profile
     enrich_catalog_with_vision(
         catalog=catalog,
         llm=llm,
@@ -1493,94 +1780,77 @@ def build_my_folder_storyboard(
         project_name=profile.name,
         episode_glossary=episode_glossary,
         cache_dir=processing_dir,
+        profile_id=profile.id,
     )
 
+    briefs_by_idx: dict[int, dict[str, Any]] = {}
     match_by_idx: dict[int, dict[str, Any]] = {}
     if llm is not None:
-        manifest_lines = []
-        for p in catalog[:400]:
-            parts = [f"- id='{p['photo_id']}'", f"nombre='{p['title']}'"]
-            if p.get("folder_context"):
-                parts.append(f"carpeta='{p['folder_context']}'")
-            if p.get("canonical_subject"):
-                parts.append(f"sujeto_visual='{p['canonical_subject']}'")
-            if p.get("visual_description"):
-                parts.append(f"desc_visual='{p['visual_description']}'")
-            if p.get("shot_kind"):
-                parts.append(f"tipo='{p['shot_kind']}'")
-            parts.append(f"archivo='{p['filename']}'")
-            if p.get("usage_instructions"):
-                parts.append(f"nota: {p['usage_instructions']}")
-            manifest_lines.append(" | ".join(parts))
+        folder_map_text, _ = build_two_level_catalog_shortlist(
+            catalog=catalog,
+            batch_briefs=[],
+            episode_glossary=episode_glossary,
+            max_items=160,
+        )
+        briefs_by_idx = _plan_visual_briefs_from_script(
+            llm=llm,
+            profile=profile,
+            title_ctx=title_ctx,
+            bible=bible,
+            chunks=chunks,
+            episode_glossary=episode_glossary,
+            mixed_mode=mixed_mode,
+            folder_map_text=folder_map_text,
+        )
+        for idx, ch in enumerate(chunks):
+            br = briefs_by_idx.get(idx) or {}
+            if br.get("scene_nature"):
+                ch["scene_nature"] = br["scene_nature"]
+            if br.get("resolved_entities"):
+                ch["resolved_entities"] = br["resolved_entities"]
+            if br.get("requested_visual"):
+                ch["visual_suggestion"] = br["requested_visual"]
+            if br.get("neutral_mood"):
+                ch["neutral_mood"] = br["neutral_mood"]
 
-        manifest_block = "FOTOS DISPONIBLES EN CARPETA DEL USUARIO:\n" + "\n".join(manifest_lines)
-        nouns_str = ", ".join(str(x) for x in (bible.get("proper_nouns") or [])[:20] if x)
-        sys_p = _build_my_folder_prompt(profile, mixed_mode=mixed_mode)
+        match_by_idx = _classify_shots_against_catalog(
+            llm=llm,
+            profile=profile,
+            title_ctx=title_ctx,
+            bible=bible,
+            chunks=chunks,
+            briefs_by_idx=briefs_by_idx,
+            catalog=catalog,
+            episode_glossary=episode_glossary,
+            mixed_mode=mixed_mode,
+        )
 
-        batch_sz = len(chunks) if len(chunks) <= 14 else 12
-        for b_start in range(0, len(chunks), batch_sz):
-            b_end = min(len(chunks), b_start + batch_sz)
-            pre_ctx = "\n".join(
-                f"[prev {i}] {chunks[i]['text'][:140]}"
-                for i in range(max(0, b_start - 2), b_start)
-            )
-            post_ctx = "\n".join(
-                f"[next {i}] {chunks[i]['text'][:140]}"
-                for i in range(b_end, min(len(chunks), b_end + 2))
-            )
-            usr_p = (
-                f"Título del vídeo: {title_ctx}\n"
-                f"Tema: {bible.get('episode_topic', profile.name)} | Época/entorno: {bible.get('era_or_setting', '')}\n"
-                + (f"Hilo narrativo: {bible.get('narrative_spine', '')}\n" if bible.get("narrative_spine") else "")
-                + (f"Entidades clave: {nouns_str}\n" if nouns_str else "")
-                + f"{manifest_block}\n\n"
-                + (f"CONTEXTO PREVIO (solo referencia):\n{pre_ctx}\n\n" if pre_ctx else "")
-                + f"TRAMOS HABLADOS DEL LOTE ({b_start}..{b_end - 1}):\n"
-                + "\n".join(
-                    f"[{i}] [{chunks[i]['start']:.2f}s-{chunks[i]['end']:.2f}s] {chunks[i]['text'][:220]}"
-                    for i in range(b_start, b_end)
-                )
-                + (f"\n\nCONTEXTO SIGUIENTE (solo referencia):\n{post_ctx}" if post_ctx else "")
-            )
-            try:
-                resp = _call_chat_json(
-                    llm,
-                    "fast",
-                    sys_p,
-                    usr_p,
-                    temperature=0.15,
-                    max_tokens=6000,
-                    stage="my_folder_match",
-                    reasoning_budget=512,
-                )
-                raw_m = resp.get("shots") or resp.get("items") or []
-                if isinstance(raw_m, list):
-                    for m_pos, m_item in enumerate(raw_m):
-                        if not isinstance(m_item, dict):
-                            continue
-                        try:
-                            m_idx = int(m_item.get("index", b_start + m_pos))
-                        except Exception:
-                            m_idx = b_start + m_pos
-                        if 0 <= m_idx < len(chunks):
-                            match_by_idx[m_idx] = m_item
-            except Exception:
-                continue
-
-    # Deterministic lexical backup for any chunk missed by an LLM batch
+    # Deterministic lexical backup ONLY if LLM is None/unconfigured or omitted an index (never override Classifier's 'none')
+    classifier_succeeded = bool(match_by_idx)
     for idx, ch in enumerate(chunks):
-        m_cur = match_by_idx.get(idx) or {}
-        if m_cur.get("exact_photo_ids") or m_cur.get("thematic_photo_ids") or m_cur.get("matched_photo_id"):
+        if idx in match_by_idx:
             continue
-        lex_exact, lex_them = _lexical_match_catalog(ch.get("text") or "", catalog, glossary=episode_glossary)
+        lex_exact, lex_them = _lexical_match_catalog(
+            f"{ch.get('visual_suggestion') or ''} {ch.get('text') or ''}",
+            catalog,
+            glossary=episode_glossary,
+        )
         if lex_exact or lex_them:
-            match_by_idx[idx] = {
-                **m_cur,
-                "exact_photo_ids": lex_exact,
-                "thematic_photo_ids": lex_them,
-                "matched_photo_id": lex_exact[0] if lex_exact else (lex_them[0] if lex_them else None),
-                "confidence": "high" if lex_exact else "medium",
-            }
+            if classifier_succeeded:
+                # Crashed LLM batch recovery stays thematic (yellow) so missing matches don't auto-pass as 90% green
+                match_by_idx[idx] = {
+                    "exact_photo_ids": [],
+                    "thematic_photo_ids": [*lex_exact, *lex_them][:6],
+                    "matched_photo_id": (lex_exact or lex_them)[0],
+                    "confidence": "medium",
+                }
+            else:
+                match_by_idx[idx] = {
+                    "exact_photo_ids": lex_exact,
+                    "thematic_photo_ids": lex_them,
+                    "matched_photo_id": lex_exact[0] if lex_exact else (lex_them[0] if lex_them else None),
+                    "confidence": "high" if lex_exact else "medium",
+                }
 
     use_contextual_stock = mixed_mode or (
         getattr(profile.visual, "folder_missing_fallback", "reuse_folder") == "contextual_stock"
@@ -1592,18 +1862,14 @@ def build_my_folder_storyboard(
         episode_use_counts=episode_use_counts,
         allow_general_fallback=not use_contextual_stock,
         protagonist_hint=f"{title_ctx} {bible.get('episode_topic', '')}",
+        chunks=chunks,
+        episode_glossary=episode_glossary,
+        green_threshold=88,
     )
 
-    # Stage-2 Global Editorial Critic: catches context mismatches & avoidable repeats across the full timeline
-    critic_fixes = _audit_my_folder_assignments(
-        llm=llm,
-        title_ctx=title_ctx,
-        bible=bible,
-        chunks=chunks,
-        catalog=catalog,
-        assigned=assigned,
-        match_by_idx=match_by_idx,
-    )
+    # Phase 2+3+4 (Guionista Visual + Clasificador 2-niveles + Verificador informado)
+    # supersede the legacy full-catalog critic when llm is present.
+    critic_fixes: dict[int, dict[str, Any]] = {}
 
     prefer_archive = bool(bible.get("prefer_historical_archive") and profile.visual.enable_public_domain_archives)
     raw_shots: list[StoryboardShot] = []
@@ -1617,6 +1883,7 @@ def build_my_folder_storyboard(
         slot = assigned[idx]
         chosen_photo = slot["photo"]
         tier = slot["tier"]
+        shot_match_score: Optional[int] = slot.get("match_score") if chosen_photo is not None else None
         is_repeat = bool(slot.get("is_repeat", False))
         repeated_from = slot.get("repeated_from_scene")
         confidence = str(m_info.get("confidence") or ("high" if tier == "exact" else "medium"))
@@ -1629,6 +1896,7 @@ def build_my_folder_storyboard(
             if c_action == "swap" and c_fix.get("photo") is not None:
                 chosen_photo = c_fix["photo"]
                 tier = "exact"
+                shot_match_score = max(78, int(shot_match_score or 78))
                 is_repeat = False
                 repeated_from = None
                 confidence = "high"
@@ -1638,6 +1906,7 @@ def build_my_folder_storyboard(
                 if mixed_mode and c_action == "flag_filler":
                     chosen_photo = None
                     tier = "none"
+                    shot_match_score = None
                     is_repeat = False
                     repeated_from = None
                     confidence = "none"
@@ -1649,6 +1918,7 @@ def build_my_folder_storyboard(
         if chosen_photo is not None and _is_out_of_context_anecdote_photo(chosen_photo, spoken):
             chosen_photo = None
             tier = "none"
+            shot_match_score = None
             is_repeat = False
             repeated_from = None
             confidence = "none"
@@ -1671,12 +1941,18 @@ def build_my_folder_storyboard(
             rationale=rationale,
             critic_flag=critic_flag,
             use_contextual_stock=use_contextual_stock,
+            match_score=shot_match_score,
         )
 
         ch_tier = ch.get("pacing_tier", "medium")
         ch_intent = str(ch.get("beat_intent") or "explanation")
         ch_ents = list(ch.get("key_entities") or _extract_visual_entities(spoken, bible)[:6])
         ch_tr = str(ch.get("transition_style") or ("crossfade" if ch_tier == "slow" else "cut"))
+        shot_alts = [
+            ShotAlternative(**alt)
+            for alt in (slot.get("alternatives") or [])[:2]
+            if isinstance(alt, dict) and alt.get("abs_path")
+        ]
         if chosen_photo is not None:
             raw_shots.append(
                 StoryboardShot(
@@ -1698,6 +1974,8 @@ def build_my_folder_storyboard(
                     ai_requested_visual=ai_req,
                     ai_decision_badge=ai_badge,
                     ai_decision_detail=ai_detail,
+                    match_score=shot_match_score,
+                    suggested_alternatives=shot_alts,
                     pacing_tier=ch_tier,  # type: ignore[arg-type]
                     beat_intent=ch_intent,
                     key_entities=ch_ents,
@@ -1707,8 +1985,9 @@ def build_my_folder_storyboard(
         else:
             # Missing match and mixed/contextual_stock enabled: resolve via context-safe ambient stock in Phase 4
             stock_stype = "stock_video" if mixed_mode else ("archive_media" if prefer_archive else "stock_video")
-            ambient_q = _build_neutral_ambient_query(bible, idx) if mixed_mode else (ctx_q or q)
-            ambient_ctx = _build_neutral_ambient_query(bible, idx + 3) if mixed_mode else ctx_q
+            pref_mood = str(ch.get("neutral_mood") or "").strip()
+            ambient_q = _build_neutral_ambient_query(bible, idx, spoken, preferred_mood=pref_mood) if mixed_mode else (ctx_q or q)
+            ambient_ctx = _build_neutral_ambient_query(bible, idx + 3, spoken, preferred_mood=pref_mood) if mixed_mode else ctx_q
             if mixed_mode:
                 ai_badge = "Ambiente neutro (modo Mixto)"
                 ai_detail = (
@@ -1732,6 +2011,7 @@ def build_my_folder_storyboard(
                     ai_requested_visual=ai_req,
                     ai_decision_badge=ai_badge,
                     ai_decision_detail=ai_detail,
+                    suggested_alternatives=shot_alts,
                     pacing_tier=ch_tier,  # type: ignore[arg-type]
                     beat_intent=ch_intent,
                     key_entities=ch_ents,
@@ -1817,8 +2097,8 @@ def build_review_shopping_list(
             f"Agrupas sugerencias visuales de vídeos en conceptos exactos en idioma '{language}' para hacer la lista de imágenes a preparar.\n"
             "REGLAS:\n"
             "- Parte estrictamente de `sugerencia` (NO inventes temas genéricos de la transcripción).\n"
-            "- CONSERVA modelos exactos, armas, vehículos, ejércitos/bandos, años y batallas (NO juntes 'F/A-18 Hornet' con 'avión', ni 'Motor Raptor 3' con 'cohete genérico', ni ejércitos distintos).\n"
-            "- Solo asigna el MISMO nombre corto cuando varias sugerencias pidan el mismo sujeto/modelo exacto (ej: 'Elon Musk con motor Raptor 3' y 'Foto de Elon Musk junto al motor Raptor 3' -> 'Elon Musk con motor SpaceX Raptor 3'; o varias fotos del mismo personaje sin modelo distinto -> 'Elon Musk').\n"
+            "- CONSERVA modelos exactos, versiones técnicas, variantes, lugares, épocas y personas (NO fusiones versiones distintas como v1 con v2 ni bandos distintos).\n"
+            "- Solo asigna el MISMO nombre corto cuando varias sugerencias pidan el mismo sujeto o modelo exacto.\n"
             'Responde JSON estricto: {"items": [{"idx": 0, "label": "Nombre exacto"}]}.'
         )
         usr_p = "ESCENAS:\n" + "\n".join(
@@ -1853,7 +2133,7 @@ def build_review_shopping_list(
             ex_list.append(sample[:120])
 
     # Exact max-per-video aggregation rule:
-    # Video A has Elon Musk (2), Video B has Elon Musk (3) -> Elon Musk (3)
+    # Video A has Topic A (2), Video B has Topic A (3) -> Topic A (3)
     items: list[dict[str, Any]] = []
     for key, disp in display_label_by_key.items():
         counts_per_vid = [vm.get(key, 0) for vm in per_video_counts.values() if vm.get(key, 0) > 0]
@@ -1975,24 +2255,11 @@ def auto_assign_review_images(
     if not video_groups:
         return {"assigned_count": 0, "touched_job_ids": []}
 
-    # Index candidates visually once using context from the target jobs
-    first_job = video_groups[0]["job"]
-    first_clip = video_groups[0]["clip"]
-    first_title = (first_clip.metadata.titles[0] if first_clip.metadata.titles else first_clip.original_title) or first_job.episode_name
-    enrich_catalog_with_vision(
-        catalog=catalog,
-        llm=llm,
-        visual_bible=first_job.visual_bible or {},
-        video_title=first_title,
-        project_name=first_job.episode_name,
-        episode_glossary=first_job.episode_glossary or {},
-        cache_dir=llm.settings.processing_dir if llm is not None else None,
-    )
-
-    cand_by_id = {str(c["photo_id"]): c for c in catalog}
+    # Index and match strictly per (profile_id, job) so one project's context never contaminates another
+    vision_cache_by_profile: dict[str, list[dict[str, Any]]] = {}
     assigned_count = 0
     touched_job_ids: set[str] = set()
-    ep_counts: dict[str, int] = {}
+    ep_counts_by_profile: dict[str, dict[str, int]] = {}
 
     for grp in video_groups:
         job = grp["job"]
@@ -2000,36 +2267,54 @@ def auto_assign_review_images(
         shots_to_fill: list[tuple[int, StoryboardShot]] = grp["shots_to_fill"]
         existing_counts: dict[str, int] = grp["existing_counts"]
         video_title = (clip.metadata.titles[0] if clip.metadata.titles else clip.original_title) or job.episode_name
+        prof_key = str(getattr(job, "profile_id", "") or "global")
+
+        if prof_key not in vision_cache_by_profile:
+            job_catalog = [dict(item) for item in catalog]
+            enrich_catalog_with_vision(
+                catalog=job_catalog,
+                llm=llm,
+                visual_bible=job.visual_bible or {},
+                video_title=video_title,
+                project_name=job.episode_name,
+                episode_glossary=job.episode_glossary or {},
+                cache_dir=llm.settings.processing_dir if llm is not None else None,
+                profile_id=prof_key,
+            )
+            vision_cache_by_profile[prof_key] = job_catalog
+        job_catalog = vision_cache_by_profile[prof_key]
+        cand_by_id = {str(c["photo_id"]): c for c in job_catalog}
+        ep_counts = ep_counts_by_profile.setdefault(prof_key, {})
 
         match_by_local_idx: dict[int, dict[str, Any]] = {}
         if llm is not None and (llm.settings.openrouter_api_key or "").strip():
-            imgs_lines = []
-            for cid, c in list(cand_by_id.items())[:400]:
-                parts = [f"- image_id='{cid}'", f"titulo='{c.get('title', '')}'"]
-                if c.get("folder_context"):
-                    parts.append(f"carpeta='{c['folder_context']}'")
-                if c.get("canonical_subject"):
-                    parts.append(f"sujeto_visual='{c['canonical_subject']}'")
-                if c.get("visual_description"):
-                    parts.append(f"desc_visual='{c['visual_description']}'")
-                if c.get("shot_kind"):
-                    parts.append(f"tipo='{c['shot_kind']}'")
-                parts.append(f"archivo='{c.get('filename', '')}'")
-                imgs_lines.append(" | ".join(parts))
-
             sys_p = (
-                "Eres Director Visual documental. Emparejas imágenes disponibles con huecos de escena en revisión.\n"
+                "Eres Selector Visual documental. Emparejas Fichas Visuales con huecos de escena en revisión usando subcarpeta/archivo/identidad/cuándo-usar y puntuación 0-100%.\n"
                 "DEVUELVE UN OBJETO PARA CADA `idx` DE `ESCENAS` DE ESTE LOTE.\n"
-                "Para cada hueco devuelve `requested_visual` (5-12 palabras en español con la imagen ideal), "
-                "`exact_image_ids` (1 a 3 IDs que encajen exactamente; el sistema rota variantes), "
-                "`thematic_image_ids` (máximo 2 fotos del mismo subtema/época, evitando rivales o caricaturas/anécdotas en escenas serias), "
-                "`image_id` principal (o null), `confidence` ('high'|'medium'|'low'|'none') y `rationale` (1 frase corta en español).\n"
-                'Responde JSON: {"matches": [{"idx": 0, "requested_visual": "...", "exact_image_ids": [], "thematic_image_ids": [], "image_id": "...|null", "confidence": "high|medium|low|none", "rationale": "..."}]}.'
+                "Para cada hueco devuelve:\n"
+                "- `requested_visual`: 5-12 palabras en español describiendo la imagen ideal\n"
+                "- `candidates`: hasta 4 opciones ordenadas por `similarity_pct` (0-100; 88-100 exacto, 50-87 alternativo/temático válido, <50 descartar), cada una con `reason` breve\n"
+                "- `exact_image_ids`, `thematic_image_ids`, `image_id` principal (o null), `confidence` ('high'|'medium'|'low'|'none'), y `rationale` (1 frase corta en español).\n"
+                'Responde JSON: {"matches": [{"idx": 0, "requested_visual": "...", "candidates": [{"photo_id": "...", "similarity_pct": 90, "reason": "..."}], "exact_image_ids": [], "thematic_image_ids": [], "image_id": "...|null", "confidence": "high|medium|low|none", "rationale": "..."}]}.'
             )
-            imgs_block = "\n".join(imgs_lines)
             batch_sz = len(shots_to_fill) if len(shots_to_fill) <= 14 else 12
             for b_start in range(0, len(shots_to_fill), batch_sz):
                 b_end = min(len(shots_to_fill), b_start + batch_sz)
+                batch_briefs = [
+                    {
+                        "text": sh.spoken_text or sh.reason or "",
+                        "requested_visual": sh.ai_requested_visual or sh.visual_suggestion or "",
+                        "resolved_entities": list(sh.key_entities or []),
+                    }
+                    for _, sh in shots_to_fill[b_start:b_end]
+                ]
+                folder_map_txt, shortlist = build_two_level_catalog_shortlist(
+                    job_catalog,
+                    batch_briefs,
+                    episode_glossary=job.episode_glossary or {},
+                    max_items=160,
+                )
+                imgs_block = "\n".join(_format_vision_card_line(c, id_field="image_id") for c in shortlist)
                 shots_txt = "\n".join(
                     f"- idx={local_i} | [{sh.start:.1f}s-{sh.end:.1f}s] sugerencia='{(sh.visual_suggestion or '')[:110]}' | texto='{(sh.spoken_text or sh.reason or '')[:160]}'"
                     for local_i, (_, sh) in list(enumerate(shots_to_fill))[b_start:b_end]
@@ -2037,18 +2322,19 @@ def auto_assign_review_images(
                 usr_p = (
                     f"Título del vídeo: {video_title}\n"
                     f"Tema: {(job.visual_bible or {}).get('episode_topic', job.episode_name)}\n"
-                    f"IMÁGENES:\n{imgs_block}\n\nESCENAS DEL LOTE ({b_start}..{b_end - 1}):\n{shots_txt}"
+                    + (f"{folder_map_txt}\n\n" if folder_map_txt else "")
+                    + f"FICHAS VISUALES CANDIDATAS ({len(shortlist)} de {len(job_catalog)}):\n{imgs_block}\n\nESCENAS DEL LOTE ({b_start}..{b_end - 1}):\n{shots_txt}"
                 )
                 try:
                     resp = _call_chat_json(
                         llm,
-                        "fast",
+                        "editorial",
                         sys_p,
                         usr_p,
                         temperature=0.1,
                         max_tokens=6000,
                         stage="review_auto_assign",
-                        reasoning_budget=384,
+                        reasoning_budget=None,
                     )
                     for pos, row in enumerate(resp.get("matches") or []):
                         if not isinstance(row, dict):
@@ -2068,7 +2354,18 @@ def auto_assign_review_images(
                         th_ids = [str(x).strip() for x in (row.get("thematic_image_ids") or []) if str(x).strip()]
                         main_id = str(row.get("image_id") or "").strip()
                         conf = str(row.get("confidence") or ("high" if main_id else "none")).strip().lower()
+                        raw_cands = row.get("candidates") or []
+                        norm_cands = []
+                        if isinstance(raw_cands, list):
+                            for rc in raw_cands:
+                                if isinstance(rc, dict) and (rc.get("photo_id") or rc.get("image_id")):
+                                    norm_cands.append({
+                                        "photo_id": str(rc.get("photo_id") or rc.get("image_id")).strip(),
+                                        "similarity_pct": rc.get("similarity_pct", 0),
+                                        "reason": rc.get("reason", ""),
+                                    })
                         match_by_local_idx[r_idx] = {
+                            "candidates": norm_cands,
                             "exact_photo_ids": ex_ids,
                             "thematic_photo_ids": th_ids,
                             "matched_photo_id": main_id,
@@ -2079,23 +2376,31 @@ def auto_assign_review_images(
                 except Exception:
                     continue
 
-        # Lexical fallback for scenes without LLM match
+        # Lexical fallback ONLY if LLM didn't return anything for this scene
+        has_llm_key = bool(llm is not None and (llm.settings.openrouter_api_key or "").strip())
         for local_i, (_, sh) in enumerate(shots_to_fill):
-            m_cur = match_by_local_idx.get(local_i, {})
-            if m_cur.get("exact_photo_ids") or m_cur.get("matched_photo_id") or m_cur.get("thematic_photo_ids"):
+            if local_i in match_by_local_idx:
                 continue
             lex_ex, lex_th = _lexical_match_catalog(
                 f"{sh.visual_suggestion} {sh.spoken_text} {sh.stock_query} {sh.reason}",
-                catalog,
+                job_catalog,
                 glossary=job.episode_glossary or {},
             )
             if lex_ex or lex_th:
-                match_by_local_idx[local_i] = {
-                    "exact_photo_ids": lex_ex,
-                    "thematic_photo_ids": lex_th,
-                    "matched_photo_id": lex_ex[0] if lex_ex else (lex_th[0] if lex_th else ""),
-                    "confidence": "high" if lex_ex else "medium",
-                }
+                if has_llm_key:
+                    match_by_local_idx[local_i] = {
+                        "exact_photo_ids": [],
+                        "thematic_photo_ids": [*lex_ex, *lex_th][:6],
+                        "matched_photo_id": (lex_ex or lex_th)[0],
+                        "confidence": "medium",
+                    }
+                else:
+                    match_by_local_idx[local_i] = {
+                        "exact_photo_ids": lex_ex,
+                        "thematic_photo_ids": lex_th,
+                        "matched_photo_id": lex_ex[0] if lex_ex else (lex_th[0] if lex_th else ""),
+                        "confidence": "high" if lex_ex else "medium",
+                    }
 
         # Track existing photos by their real storyboard index so adjacent repeats are prevented without blocking non-adjacent shots
         existing_photo_by_pos: dict[int, str] = {}
@@ -2105,7 +2410,7 @@ def auto_assign_review_images(
                     rp = str(Path(s_obj.local_media_path).resolve())
                 except Exception:
                     rp = str(s_obj.local_media_path)
-                for p in catalog:
+                for p in job_catalog:
                     try:
                         if str(Path(str(p["abs_path"])).resolve()) == rp:
                             existing_photo_by_pos[s_pos] = str(p["photo_id"])
@@ -2113,9 +2418,17 @@ def auto_assign_review_images(
                     except Exception:
                         pass
 
+        chunk_contexts = [
+            {
+                "spoken_text": sh.spoken_text or sh.reason or "",
+                "visual_suggestion": sh.visual_suggestion or "",
+                "key_entities": sh.key_entities or [],
+            }
+            for _, sh in shots_to_fill
+        ]
         assigned_slots = assign_photos_with_rotation(
             scene_count=len(shots_to_fill),
-            catalog=catalog,
+            catalog=job_catalog,
             llm_match_by_idx=match_by_local_idx,
             episode_use_counts=ep_counts,
             allow_general_fallback=False,
@@ -2123,12 +2436,23 @@ def auto_assign_review_images(
             scene_positions=[s_pos for s_pos, _ in shots_to_fill],
             existing_photo_by_pos=existing_photo_by_pos,
             protagonist_hint=f"{video_title} {(job.visual_bible or {}).get('episode_topic', '')}",
+            chunks=chunk_contexts,
+            episode_glossary=job.episode_glossary or {},
+            green_threshold=88,
         )
 
         for local_i, (_, sh) in enumerate(shots_to_fill):
             slot = assigned_slots[local_i]
+            shot_alts = [
+                ShotAlternative(**alt)
+                for alt in (slot.get("alternatives") or [])[:2]
+                if isinstance(alt, dict) and alt.get("abs_path")
+            ]
             chosen = slot["photo"]
             if chosen is None:
+                if shot_alts:
+                    sh.suggested_alternatives = shot_alts
+                    touched_job_ids.add(job.job_id)
                 continue
             try:
                 abs_resolved = str(Path(str(chosen["abs_path"])).resolve())
@@ -2137,6 +2461,7 @@ def auto_assign_review_images(
 
             m_loc = match_by_local_idx.get(local_i, {})
             req_vis = str(m_loc.get("requested_visual") or sh.visual_suggestion or sh.spoken_text or "").strip()
+            shot_sc: Optional[int] = slot.get("match_score")
             r_status, ai_req, ai_badge, ai_detail, r_note = _build_ai_decision_fields(
                 requested_visual=req_vis,
                 chosen_photo=chosen,
@@ -2145,6 +2470,7 @@ def auto_assign_review_images(
                 repeated_from_scene=slot.get("repeated_from_scene"),
                 confidence=str(m_loc.get("confidence") or ("high" if slot["tier"] == "exact" else "medium")),
                 rationale=str(m_loc.get("rationale") or ""),
+                match_score=shot_sc,
             )
             sh.source_type = "custom_image"
             sh.custom_image_id = chosen.get("custom_image_id") or chosen.get("photo_id")
@@ -2157,6 +2483,8 @@ def auto_assign_review_images(
             sh.ai_requested_visual = ai_req
             sh.ai_decision_badge = ai_badge
             sh.ai_decision_detail = ai_detail
+            sh.match_score = shot_sc
+            sh.suggested_alternatives = shot_alts
             assigned_count += 1
             touched_job_ids.add(job.job_id)
 

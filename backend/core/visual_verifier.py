@@ -14,7 +14,8 @@ from backend.config import Settings
 from backend.core.image_utils import IMAGE_FILE_EXTENSIONS, open_image_normalized
 from backend.core.openrouter_client import OpenRouterClient
 from backend.core.stock_fetcher import StockFetcher
-from backend.models.job import ShotReviewStatus, StoryboardPlan, StoryboardShot
+from backend.core.visual_director import _build_neutral_ambient_query
+from backend.models.job import ShotAlternative, ShotReviewStatus, StoryboardPlan, StoryboardShot
 from backend.models.profile import PodcasterProfile
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
@@ -199,8 +200,27 @@ def _evaluate_shots_batch(
         wanted = (sh.ai_requested_visual or sh.visual_suggestion or sh.stock_query or "").strip()[:140]
         ents = ", ".join(sh.key_entities or [])
         amb_tag = " [AMBIENTE_NEUTRO_MIXTO]" if (mixed_mode and sh.source_type == "stock_video") else ""
+        extra_ctx = ""
+        if sh.source_type == "custom_image":
+            meta_bits: list[str] = []
+            if sh.local_media_path:
+                lp = Path(sh.local_media_path)
+                meta_bits.append(f"carpeta='{lp.parent.name}'")
+                meta_bits.append(f"archivo='{sh.custom_image_filename or lp.name}'")
+            elif sh.custom_image_filename:
+                meta_bits.append(f"archivo='{sh.custom_image_filename}'")
+            if sh.match_score is not None:
+                meta_bits.append(f"parecido={int(sh.match_score)}%")
+            if sh.suggested_alternatives:
+                alts_s = ", ".join(
+                    f"alt{ai + 1}:'{a.title or a.filename}'({a.folder_context or '-'}, {a.match_score or 0}%)"
+                    for ai, a in enumerate(sh.suggested_alternatives[:2])
+                )
+                meta_bits.append(f"alternativas=[{alts_s}]")
+            if meta_bits:
+                extra_ctx = " | " + " ".join(meta_bits)
         lines.append(
-            f"[{slot}] tipo={sh.source_type}{amb_tag} | entidades=[{ents}] | subtítulo=\"{spoken}\" | esperado=\"{wanted}\""
+            f"[{slot}] tipo={sh.source_type}{amb_tag}{extra_ctx} | entidades=[{ents}] | subtítulo=\"{spoken}\" | esperado=\"{wanted}\""
         )
 
     sys_prompt = (
@@ -214,9 +234,12 @@ def _evaluate_shots_batch(
         "- REGLA `[AMBIENTE_NEUTRO_MIXTO]`: si el plano lleva esa etiqueta es un vídeo ambiental neutro de relleno en modo Mixto (cielo, nubes, paisaje, horizonte, luces desenfocadas o atmósfera general). "
         "Considéralo `verified` (score >= 0.75) siempre que sea limpio, neutro y coherente con la época/tono; NO lo suspendas solo porque no muestre literalmente el objeto nombrado en el subtítulo, "
         "y suspéndelo ÚNICAMENTE si muestra personas en primer plano fuera de contexto, vehículos erróneos, oficinas modernas anacrónicas o marcas de agua.\n"
+        "- REGLA DE SENTIDO COMÚN PARA FOTOS PROPIAS (`tipo=custom_image`): evalúalas CON SU `carpeta`, `archivo`, `parecido` y píxeles. "
+        "Respeta la identidad indicada por la subcarpeta/archivo cuando el subtítulo describe ese sujeto (incluso rasgos abstractos), y suspende (`failed`) SOLO si hay contradicción obvia "
+        "(carpeta/modelo distinto al citado, anacronismo grave o caricatura/meme en escena seria). Si el plano falla o flojea y una de `alternativas=[alt1:..., alt2:...]` encaja claramente mejor, indica `prefer_alternative: 1` o `2` (si no, `0`).\n"
         "Cuando devuelvas `failed` o `warning`, sugiere `repair_query` (2-4 palabras en INGLÉS de escena real/ambiental coherente).\n"
         "Responde JSON estricto:\n"
-        '{"verdicts": [{"slot": 1, "status": "verified|warning|failed", "score": 0.9, "issue": "explicación breve en español", "repair_query": "english query"}]}'
+        '{"verdicts": [{"slot": 1, "status": "verified|warning|failed", "score": 0.9, "prefer_alternative": 0, "issue": "explicación breve en español", "repair_query": "english query"}]}'
     )
     user_text = f"{bible_summary}\n\nPLANOS A AUDITAR:\n" + "\n".join(lines)
 
@@ -243,9 +266,16 @@ def _evaluate_shots_batch(
             sc = max(0.0, min(1.0, float(item.get("score", 0.85 if st == "verified" else (0.55 if st == "warning" else 0.2)))))
         except Exception:
             sc = 0.85 if st == "verified" else (0.55 if st == "warning" else 0.2)
+        try:
+            pref_alt = int(item.get("prefer_alternative") or 0)
+        except Exception:
+            pref_alt = 0
+        if pref_alt not in (1, 2):
+            pref_alt = 0
         out[shot_idx] = {
             "status": st,
             "score": round(sc, 2),
+            "prefer_alternative": pref_alt,
             "issue": str(item.get("issue") or "").strip()[:180],
             "repair_query": str(item.get("repair_query") or "").strip()[:80],
         }
@@ -303,6 +333,18 @@ def verify_storyboard_screen_alignment(
             sh.review_status = "red"
             stats["failed"] += 1
             continue
+        if (
+            sh.source_type == "custom_image"
+            and sh.review_status == "green"
+            and sh.match_score is not None
+            and sh.match_score >= 88
+        ):
+            sh.verification_status = "verified"
+            sh.verification_score = round(min(1.0, max(0.88, sh.match_score / 100.0)), 2)
+            sh.verification_note = sh.verification_note or f"Selección de alta confianza ({int(sh.match_score)}%)."
+            stats["checked"] += 1
+            stats["verified"] += 1
+            continue
         auditable.append((idx, sh, frame))
 
     if not auditable:
@@ -334,21 +376,65 @@ def verify_storyboard_screen_alignment(
         stats["checked"] += 1
         st = v["status"]
         sc = float(v["score"])
+        pref_alt = int(v.get("prefer_alternative") or 0)
         issue = v["issue"]
         repair_q = v["repair_query"]
 
+        if (
+            sh.source_type == "custom_image"
+            and pref_alt in (1, 2)
+            and (st == "failed" or (st == "warning" and sc < 0.55))
+            and (pref_alt - 1) < len(sh.suggested_alternatives)
+        ):
+            alt = sh.suggested_alternatives[pref_alt - 1]
+            alt_path = Path(alt.abs_path) if alt.abs_path else None
+            if alt_path is not None and alt_path.exists() and alt_path.is_file():
+                prev_alt: Optional[ShotAlternative] = None
+                if sh.local_media_path:
+                    prev_p = Path(sh.local_media_path)
+                    prev_alt = ShotAlternative(
+                        photo_id=sh.custom_image_id or sh.custom_image_filename or prev_p.stem,
+                        abs_path=str(sh.local_media_path),
+                        filename=sh.custom_image_filename or prev_p.name,
+                        title=prev_p.stem,
+                        folder_context=prev_p.parent.name if prev_p.parent.name else "",
+                        match_score=sh.match_score or 50,
+                        reason="Selección previa antes de ajuste del verificador",
+                    )
+                remaining_alts = [
+                    a for ai, a in enumerate(sh.suggested_alternatives) if ai != (pref_alt - 1)
+                ]
+                if prev_alt is not None and prev_alt.abs_path != str(alt_path):
+                    remaining_alts.append(prev_alt)
+                sh.suggested_alternatives = remaining_alts[:2]
+                sh.local_media_path = str(alt_path)
+                sh.custom_image_filename = alt.filename or alt_path.name
+                sh.custom_image_id = None
+                sh.match_score = alt.match_score
+                sh.review_status = "yellow"
+                sh.verification_status = "warning"
+                sh.verification_score = max(0.6, round((alt.match_score or 65) / 100.0, 2))
+                pct_txt = f" ({alt.match_score}%)" if alt.match_score else ""
+                sh.ai_decision_badge = f"Alternativa promovida{pct_txt}"
+                sh.verification_note = f"Verificador promovió «{alt.title or alt_path.name}»: {issue or 'mejor ajuste visual'}"[:240]
+                if not sh.review_note:
+                    sh.review_note = sh.verification_note
+                stats["repaired"] += 1
+                stats["warning"] += 1
+                continue
+
         can_auto_repair = bool(
             stock_fetcher is not None
-            and (
-                sh.source_type in ("stock_video", "stock_photo", "archive_media")
-                or (mixed_mode and sh.source_type == "custom_image")
-            )
+            and sh.source_type in ("stock_video", "stock_photo", "archive_media")
         )
 
         if st == "failed" or (st == "warning" and sc < 0.45):
             if can_auto_repair and stock_fetcher is not None:
                 use_ambient = mixed_mode
-                fallback_q = repair_q or sh.contextual_broll_query or str(bible.get("fallback_query") or "dramatic clouds sky timelapse")
+                ambient_ctx_q = _build_neutral_ambient_query(bible, idx + 7, sh.spoken_text or sh.reason or "")
+                fallback_q = ambient_ctx_q if use_ambient else (
+                    repair_q or sh.contextual_broll_query or str(bible.get("fallback_query") or "dramatic clouds sky timelapse")
+                )
                 pref_t = "video" if use_ambient else (
                     "archive_media" if (sh.source_type == "archive_media" or prefer_archive) else ("photo" if sh.source_type == "stock_photo" else "video")
                 )
@@ -367,8 +453,9 @@ def verify_storyboard_screen_alignment(
                     allow_archive=False if use_ambient else (profile.visual.enable_public_domain_archives and bool(bible.get("prefer_historical_archive"))),
                     allowed_providers=allowed_providers or list(profile.visual.allowed_media_providers),
                     episode_scope=episode_scope,
-                    contextual_broll_query=sh.contextual_broll_query or fallback_q,
+                    contextual_broll_query=(_build_neutral_ambient_query(bible, idx + 11, sh.spoken_text or sh.reason or "") if use_ambient else (sh.contextual_broll_query or fallback_q)),
                     ambient_only=use_ambient,
+                    profile_id=profile.id,
                 )
                 if rep is not None:
                     new_id, new_path, new_mtype, _ = rep

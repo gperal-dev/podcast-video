@@ -1529,6 +1529,8 @@ def _run_xfade_safe_run(
         cum_offset = offset
         prev_stream_dur = offset + actual_durs[i]
 
+    expected_run_dur = round(sum(run_nominal_durs), 4)
+    filters.append(f"[{cur_label}]tpad=stop_mode=clone:stop_duration=0.25[vrunpad]")
     fc = ";".join(filters)
     _run_ffmpeg_with_fallback(
         ffmpeg_path,
@@ -1537,7 +1539,9 @@ def _run_xfade_safe_run(
             "-filter_complex",
             fc,
             "-map",
-            f"[{cur_label}]",
+            "[vrunpad]",
+            "-t",
+            f"{expected_run_dur:.4f}",
             "-r",
             "30",
             "-video_track_timescale",
@@ -2541,7 +2545,7 @@ def render_final_video(
                     if (add_transition_tail and idx < total_shots - 1 and idx < len(boundary_specs))
                     else 0.0
                 )
-                dur_ov = round(nominal_durs[idx] + tail_sec, 4)
+                dur_ov = round(nominal_durs[idx] + tail_sec + (0.06 if tail_sec > 0 else 0.0), 4)
                 seg_path = tmp_dir / f"seg_{idx:03d}_{'xf' if add_transition_tail else 'cat'}.mp4"
                 _render_single_shot(
                     shot=sh,

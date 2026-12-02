@@ -627,6 +627,16 @@ export interface AppSettings {
     openrouter_model_editorial_strong: string;
     openrouter_model_image: string;
   };
+  model_presets?: Record<
+    string,
+    {
+      label: string;
+      openrouter_model_fast: string;
+      openrouter_model_editorial: string;
+      openrouter_model_editorial_strong: string;
+      openrouter_model_image: string;
+    }
+  >;
 }
 
 export interface DeletedProjectArchive {
@@ -697,6 +707,16 @@ export interface ClipMetadata {
   chapters: ChapterMark[];
 }
 
+export interface ShotAlternative {
+  photo_id?: string;
+  abs_path: string;
+  filename?: string;
+  title?: string;
+  folder_context?: string;
+  match_score: number;
+  reason?: string;
+}
+
 export interface StoryboardShot {
   ai_cost_usd?: number;
   image_history?: unknown[];
@@ -722,6 +742,8 @@ export interface StoryboardShot {
   ai_requested_visual?: string;
   ai_decision_badge?: string;
   ai_decision_detail?: string;
+  match_score?: number | null;
+  suggested_alternatives?: ShotAlternative[];
   pacing_tier?: "fast" | "medium" | "slow";
   beat_intent?: string;
   key_entities?: string[];

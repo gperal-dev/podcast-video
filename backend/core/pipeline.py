@@ -3443,7 +3443,7 @@ class JobManager:
                 self._set_phase(job, "visual_direction", "running", 2.0, "Generando storyboard y subtítulos...")
                 self._save_job(job)
 
-                fetcher = StockFetcher(self.settings, episode_scope=draft_cache_key)
+                fetcher = StockFetcher(self.settings, episode_scope=draft_cache_key, profile_id=profile.id)
                 font_path = self.store.resolve_font_path(profile.id, profile.subtitles.font_file)
                 total_c = len(job.clips)
                 active_provs = list(
@@ -3642,6 +3642,24 @@ class JobManager:
                                 )
                                 pending_stock.append((sh_idx, sh, pref, allow_arch))
 
+                        if eff_img_source == "mixed" and getattr(profile.visual, "enable_living_backgrounds", True) and not clip.living_backdrop_path:
+                            try:
+                                pre_style_cfg = resolve_pro_editing_style(profile, job.visual_bible, clip)
+                                pre_bd = generate_or_load_living_backdrop(
+                                    cache_dir=jdir / "living_backdrops",
+                                    aspect_ratio=clip.aspect_ratio,
+                                    visual_bible=job.visual_bible,
+                                    episode_name=job.episode_name,
+                                    profile=profile,
+                                    style_cfg=pre_style_cfg,
+                                    settings=self.settings,
+                                    cost_tracker=cost_tracker,
+                                )
+                                clip.living_backdrop_path = str(pre_bd)
+                                sync_cost()
+                            except Exception:
+                                pass
+
                         def _fetch_one_shot(item: tuple[int, Any, str, bool]) -> tuple[int, Any, Optional[tuple[Any, ...]]]:
                             sh_i, sh_obj, pref_t, arch_ok = item
                             self._check_cancel(cancel_ev)
@@ -3662,6 +3680,7 @@ class JobManager:
                                 episode_scope=draft_cache_key,
                                 contextual_broll_query=getattr(sh_obj, "contextual_broll_query", "") or "",
                                 ambient_only=(eff_img_source == "mixed"),
+                                profile_id=profile.id,
                             )
                             return sh_i, sh_obj, hit_res
 
@@ -3694,6 +3713,7 @@ class JobManager:
                                                     episode_scope=draft_cache_key,
                                                     contextual_broll_query=getattr(sh, "contextual_broll_query", "") or "",
                                                     ambient_only=(eff_img_source == "mixed"),
+                                                    profile_id=profile.id,
                                                 )
                                                 if retry_hit:
                                                     asset_id, lpath, actual_t, audit_info = retry_hit
@@ -3730,7 +3750,14 @@ class JobManager:
                                             log_cb=log_cb,
                                         )
                                     else:
-                                        if eff_render_policy == "pause_for_review" or not job.auto_mode:
+                                        if eff_img_source == "mixed" and clip.living_backdrop_path and Path(clip.living_backdrop_path).exists():
+                                            sh.source_type = "custom_image"
+                                            sh.local_media_path = clip.living_backdrop_path
+                                            sh.stock_asset_id = None
+                                            sh.review_status = "yellow"
+                                            sh.ai_decision_badge = "Ambiente neutro (fondo atmosférico)"
+                                            sh.review_note = "Ambiente neutro (fondo atmosférico) — revisar en modo Mixto"
+                                        elif eff_render_policy == "pause_for_review" or not job.auto_mode:
                                             sh.source_type = "manual_empty"
                                             sh.review_status = "red"
                                             sh.review_note = f"Sin resultado de stock para «{sh.stock_query}»"
@@ -3801,18 +3828,19 @@ class JobManager:
                             style_cfg = resolve_pro_editing_style(profile, job.visual_bible, clip)
                             clip.resolved_editing_style = str(style_cfg.get("id") or "documentary_cinematic")
                             if getattr(profile.visual, "enable_living_backgrounds", True):
-                                backdrop_path = generate_or_load_living_backdrop(
-                                    cache_dir=jdir / "living_backdrops",
-                                    aspect_ratio=clip.aspect_ratio,
-                                    visual_bible=job.visual_bible,
-                                    episode_name=job.episode_name,
-                                    profile=profile,
-                                    style_cfg=style_cfg,
-                                    settings=self.settings,
-                                    cost_tracker=cost_tracker,
-                                )
-                                clip.living_backdrop_path = str(backdrop_path)
-                                sync_cost()
+                                if not clip.living_backdrop_path or not Path(clip.living_backdrop_path).exists():
+                                    backdrop_path = generate_or_load_living_backdrop(
+                                        cache_dir=jdir / "living_backdrops",
+                                        aspect_ratio=clip.aspect_ratio,
+                                        visual_bible=job.visual_bible,
+                                        episode_name=job.episode_name,
+                                        profile=profile,
+                                        style_cfg=style_cfg,
+                                        settings=self.settings,
+                                        cost_tracker=cost_tracker,
+                                    )
+                                    clip.living_backdrop_path = str(backdrop_path)
+                                    sync_cost()
                             pro_stats = plan_pro_storyboard_enhancements(
                                 storyboard=sb,
                                 profile=profile,

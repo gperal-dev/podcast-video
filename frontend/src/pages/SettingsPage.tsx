@@ -411,73 +411,163 @@ export function SettingsPage({
                   </h2>
                   <button
                     type="button"
-                    title="Restaurar configuración actual de modelos"
+                    title="Restaurar configuración por defecto (Económico)"
                     aria-label="Restaurar configuración actual de modelos"
                     onClick={() => {
                       const defs = settings.default_models;
                       if (!defs) return;
                       setSettings({ ...settings, ...defs });
-                      autoSavePatch(defs, "Configuración de modelos restaurada.");
+                      autoSavePatch(defs, "Configuración económica por defecto restaurada.");
                     }}
                     className="studio-btn-secondary inline-flex h-7 w-7 items-center justify-center rounded-full"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                   </button>
                 </div>
-                <div>
-                  <label htmlFor="set-m-fast" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Modelo rápido (clasificación y metadatos)
-                  </label>
-                  <input
-                    id="set-m-fast"
-                    type="text"
-                    value={settings.openrouter_model_fast}
-                    onChange={(e) => setSettings({ ...settings, openrouter_model_fast: e.target.value })}
-                    onBlur={(e) => autoSavePatch({ openrouter_model_fast: e.target.value })}
-                    className="studio-input mt-1 w-full px-3 py-2 font-mono text-xs"
-                  />
+
+                {/* 2 quick preset profiles: Economic (default) vs Maximum Precision */}
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {(() => {
+                    const budgetCfg = settings.model_presets?.budget || {
+                      label: "Económico · Calidad/Precio (Recomendado)",
+                      openrouter_model_fast: "openai/gpt-4.1-mini",
+                      openrouter_model_editorial: "deepseek/deepseek-v3.2",
+                      openrouter_model_editorial_strong: "openai/gpt-4.1-mini",
+                      openrouter_model_image: "google/gemini-2.5-flash-image",
+                    };
+                    const precCfg = settings.model_presets?.precision || {
+                      label: "Máxima Precisión",
+                      openrouter_model_fast: "google/gemini-3.6-flash",
+                      openrouter_model_editorial: "deepseek/deepseek-v3.2",
+                      openrouter_model_editorial_strong: "google/gemini-3.8-flash",
+                      openrouter_model_image: "google/gemini-2.5-flash-image",
+                    };
+                    const isBudget =
+                      settings.openrouter_model_fast === budgetCfg.openrouter_model_fast &&
+                      settings.openrouter_model_editorial_strong === budgetCfg.openrouter_model_editorial_strong;
+                    const isPrec =
+                      settings.openrouter_model_fast === precCfg.openrouter_model_fast &&
+                      settings.openrouter_model_editorial_strong === precCfg.openrouter_model_editorial_strong;
+                    return (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const patch = {
+                              openrouter_model_fast: budgetCfg.openrouter_model_fast,
+                              openrouter_model_editorial: budgetCfg.openrouter_model_editorial,
+                              openrouter_model_editorial_strong: budgetCfg.openrouter_model_editorial_strong,
+                              openrouter_model_image: budgetCfg.openrouter_model_image,
+                            };
+                            setSettings({ ...settings, ...patch });
+                            autoSavePatch(patch, "Perfil Económico (Calidad/Precio) activado.");
+                          }}
+                          className="studio-card flex flex-col items-start gap-1 p-3 text-left transition"
+                          style={{
+                            borderWidth: isBudget ? "2px" : "1px",
+                            borderColor: isBudget ? "var(--accent)" : "var(--border-subtle)",
+                            backgroundColor: isBudget ? "var(--accent-soft)" : "var(--bg-surface)",
+                          }}
+                        >
+                          <span className="font-bold" style={{ color: "var(--ink-primary)" }}>
+                            Económico · Calidad/Precio (Por defecto)
+                          </span>
+                          <span className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                            ~0,15–0,25 $ por vídeo · GPT-4.1 Mini + DeepSeek v3.2. Visión y precisión técnica sólidas al mínimo coste.
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const patch = {
+                              openrouter_model_fast: precCfg.openrouter_model_fast,
+                              openrouter_model_editorial: precCfg.openrouter_model_editorial,
+                              openrouter_model_editorial_strong: precCfg.openrouter_model_editorial_strong,
+                              openrouter_model_image: precCfg.openrouter_model_image,
+                            };
+                            setSettings({ ...settings, ...patch });
+                            autoSavePatch(patch, "Perfil Máxima Precisión activado.");
+                          }}
+                          className="studio-card flex flex-col items-start gap-1 p-3 text-left transition"
+                          style={{
+                            borderWidth: isPrec ? "2px" : "1px",
+                            borderColor: isPrec ? "var(--accent)" : "var(--border-subtle)",
+                            backgroundColor: isPrec ? "var(--accent-soft)" : "var(--bg-surface)",
+                          }}
+                        >
+                          <span className="font-bold" style={{ color: "var(--ink-primary)" }}>
+                            Máxima Precisión
+                          </span>
+                          <span className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                            Gemini 3.6 / 3.8 Flash + DeepSeek v3.2. Mayor rigor visual y semántico en proyectos exigentes.
+                          </span>
+                        </button>
+                      </>
+                    );
+                  })()}
                 </div>
-                <div>
-                  <label htmlFor="set-m-ed" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Modelo editorial principal
-                  </label>
-                  <input
-                    id="set-m-ed"
-                    type="text"
-                    value={settings.openrouter_model_editorial}
-                    onChange={(e) => setSettings({ ...settings, openrouter_model_editorial: e.target.value })}
-                    onBlur={(e) => autoSavePatch({ openrouter_model_editorial: e.target.value })}
-                    className="studio-input mt-1 w-full px-3 py-2 font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="set-m-strong" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Modelo experto (reparación compleja)
-                  </label>
-                  <input
-                    id="set-m-strong"
-                    type="text"
-                    value={settings.openrouter_model_editorial_strong}
-                    onChange={(e) =>
-                      setSettings({ ...settings, openrouter_model_editorial_strong: e.target.value })
-                    }
-                    onBlur={(e) => autoSavePatch({ openrouter_model_editorial_strong: e.target.value })}
-                    className="studio-input mt-1 w-full px-3 py-2 font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="set-m-img" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Modelo de imágenes (pre-producción)
-                  </label>
-                  <input
-                    id="set-m-img"
-                    type="text"
-                    value={settings.openrouter_model_image}
-                    onChange={(e) => setSettings({ ...settings, openrouter_model_image: e.target.value })}
-                    onBlur={(e) => autoSavePatch({ openrouter_model_image: e.target.value })}
-                    className="studio-input mt-1 w-full px-3 py-2 font-mono text-xs"
-                  />
-                </div>
+
+                <details className="studio-card-subtle p-3">
+                  <summary className="cursor-pointer font-semibold" style={{ color: "var(--ink-primary)" }}>
+                    Editar IDs de modelos manualmente ({settings.openrouter_model_fast})
+                  </summary>
+                  <div className="mt-3 space-y-3">
+                    <div>
+                      <label htmlFor="set-m-fast" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Modelo rápido y visión (selección de fotos y verificación)
+                      </label>
+                      <input
+                        id="set-m-fast"
+                        type="text"
+                        value={settings.openrouter_model_fast}
+                        onChange={(e) => setSettings({ ...settings, openrouter_model_fast: e.target.value })}
+                        onBlur={(e) => autoSavePatch({ openrouter_model_fast: e.target.value })}
+                        className="studio-input mt-1 w-full px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="set-m-ed" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Modelo editorial principal
+                      </label>
+                      <input
+                        id="set-m-ed"
+                        type="text"
+                        value={settings.openrouter_model_editorial}
+                        onChange={(e) => setSettings({ ...settings, openrouter_model_editorial: e.target.value })}
+                        onBlur={(e) => autoSavePatch({ openrouter_model_editorial: e.target.value })}
+                        className="studio-input mt-1 w-full px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="set-m-strong" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Modelo experto (reparación compleja)
+                      </label>
+                      <input
+                        id="set-m-strong"
+                        type="text"
+                        value={settings.openrouter_model_editorial_strong}
+                        onChange={(e) =>
+                          setSettings({ ...settings, openrouter_model_editorial_strong: e.target.value })
+                        }
+                        onBlur={(e) => autoSavePatch({ openrouter_model_editorial_strong: e.target.value })}
+                        className="studio-input mt-1 w-full px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="set-m-img" className="block font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                        Modelo de imágenes (pre-producción)
+                      </label>
+                      <input
+                        id="set-m-img"
+                        type="text"
+                        value={settings.openrouter_model_image}
+                        onChange={(e) => setSettings({ ...settings, openrouter_model_image: e.target.value })}
+                        onBlur={(e) => autoSavePatch({ openrouter_model_image: e.target.value })}
+                        className="studio-input mt-1 w-full px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                </details>
               </div>
             </div>
           )}
